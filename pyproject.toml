@@ -93,6 +93,7 @@ proxy = [
     "websockets>=15.0.1,<16.0",
     "boto3>=1.43.117,<2.0",
     "azure-identity>=1.25.2,<2.0",
+    "google-auth>=2.52.0,<3.0",
     "azure-storage-blob>=12.28.0,<13.0",
     "mcp>=2.3.0,<3",
     "httpx2>=2.10.0,<3",
