@@ -5,11 +5,15 @@ import pytest
 from pydantic import ValidationError
 
 from litellm.proxy.agent_discovery.contracts import (
+    Agent,
     AgentCoreRuntime,
+    FoundryObjects,
     Page,
     ScopeMismatch,
     Source,
     check_vertex_project,
+    parse,
+    unique_fields,
 )
 
 FOUNDRY: Final = Source(
@@ -83,10 +87,71 @@ def test_vertex_number_has_one_canonical_quota():
         Source.model_validate({**VERTEX.model_dump(), "project_number": "0123"})
 
 
+def test_rejected_foundry_page_does_not_consume_object_ids():
+    objects: Final = FoundryObjects()
+    bad: Final = {**BILLING, "id": "asst_invalid", "name": "Other"}
+    with pytest.raises(ValueError, match="invalid provider id"):
+        parse(FOUNDRY, None, {"data": [BILLING, bad], "has_more": False}, objects)
+    page: Final = parse(FOUNDRY, None, {"data": [BILLING], "has_more": False}, objects)
+    assert [agent.name for agent in page.agents] == ["Billing"]
+
+
+def test_foundry_preserves_project_name_and_keeps_cursor_separate():
+    assert FOUNDRY.project == "Core.Project_1"
+    page: Final = parse(
+        FOUNDRY, None, {"data": [{**BILLING, "private": "discard"}], "has_more": True, "last_id": "opaque"}
+    )
+    assert page == Page(
+        agents=(Agent(external_id="azure_foundry/finance/Core.Project_1/Billing", name="Billing", version="3"),),
+        cursor="opaque",
+    )
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"has_more": True},
+        {"has_more": 1},
+        {"has_more": True, "last_id": "other"},
+        {"data": [BILLING, BILLING]},
+        {"data": [BILLING, {**BILLING, "name": "Legal"}]},
+        {"data": [{**BILLING, "object": "assistant"}]},
+        {"data": [{**BILLING, "id": "asst_example"}]},
+        {"data": [{**BILLING, "error": "partial"}]},
+        {"data": [{"id": "abc"}]},
+        {"data": [{**BILLING, "id": " "}]},
+        {"data": [{**BILLING, "versions": {"latest": None}}]},
+        {"error": "partial"},
+        {"data": {}},
+    ],
+)
+def test_incomplete_foundry_pages_are_not_empty_scans(patch: Mapping[str, object]):
+    with pytest.raises(
+        ValueError,
+        match=r"pagination|last object|duplicate agent|Foundry name|provider id|validation error|invalid listing|provider error",
+    ):
+        parse(FOUNDRY, None, {"data": [BILLING], "has_more": False, **patch})
+
+
+@pytest.mark.parametrize("project,region", [("123", "us-west1"), ("456", "us-central1"), ("my-project", "us-central1")])
+def test_vertex_rejects_same_short_id_outside_verified_scope(project: str, region: str):
+    name: Final = f"projects/{project}/locations/{region}/reasoningEngines/55"
+    with pytest.raises(ScopeMismatch):
+        parse(VERTEX, None, {"reasoningEngines": [{"name": name}]})
+
+
 @pytest.mark.parametrize("project_id", [None, 123, "", "123", "bad project", "other"])
 def test_vertex_rejects_invalid_project_identity(project_id: object):
     with pytest.raises(ScopeMismatch):
         check_vertex_project(VERTEX, {"name": "projects/123", "projectId": project_id})
+
+
+def test_vertex_empty_proto_and_repeated_token():
+    assert parse(VERTEX, None, {}) == Page(agents=())
+    with pytest.raises(ValueError, match="repeated continuation"):
+        parse(VERTEX, "again", {"nextPageToken": "again"})
+    with pytest.raises(ValueError, match="duplicate field"):
+        unique_fields([("reasoningEngines", []), ("reasoningEngines", [])])
 
 
 @pytest.mark.parametrize("runtime_id", [None, "", " ", 42, "invalid", "A" * 49 + "-abcdefghij"])
@@ -101,7 +166,16 @@ def test_aws_rejects_malformed_id_even_when_arn_matches(runtime_id: str | int | 
         "agentRuntimeVersion": "1",
     }
     with pytest.raises(ValueError, match=r"agentRuntimeId|provider id"):
-        AgentCoreRuntime.model_validate(row).check_scope(aws)
+        parse(aws, None, {"agentRuntimes": [row]})
+
+
+def test_full_foundry_page_keeps_last_object():
+    rows: Final = [{"id": str(i), "name": str(i)} for i in range(100)]
+    body: Final = {"data": rows, "has_more": True, "last_id": "99"}
+    page: Final = parse(FOUNDRY, None, body)
+    assert len(page.agents) == 100
+    assert page.cursor == "99"
+    assert page.agents[-1] == Agent(external_id=FOUNDRY.scope + "/99", name="99")
 
 
 @pytest.mark.parametrize("account", ["12345678901", "1234567890123", "12345678901a"])
@@ -131,7 +205,7 @@ def test_aws_rejects_arn_from_another_scope_or_runtime(arn: str):
         "agentRuntimeVersion": "1",
     }
     with pytest.raises(ScopeMismatch):
-        AgentCoreRuntime.model_validate(row).check_scope(aws)
+        parse(aws, None, {"agentRuntimes": [row]})
 
 
 @pytest.mark.parametrize(
@@ -158,13 +232,13 @@ def test_aws_requires_a_named_version(field: str, value: str | None):
         "agentRuntimeName": name,
         "agentRuntimeVersion": "99999",
     }
-    AgentCoreRuntime.model_validate(row).check_scope(aws)
+    assert parse(aws, None, {"agentRuntimes": [row]}).agents == (Agent(external_id=arn, name=name, version="99999"),)
     if value is None:
         del row[field]
     else:
         row[field] = value
     with pytest.raises(ValueError, match=field):
-        AgentCoreRuntime.model_validate(row).check_scope(aws)
+        parse(aws, None, {"agentRuntimes": [row]})
 
 
 @pytest.mark.parametrize(
