@@ -629,6 +629,9 @@ class ProxyExtrasDBManager:
     @staticmethod
     def _mark_migrations_applied(migrations_dir: str) -> None:
         migration_names = ProxyExtrasDBManager._get_migration_names(migrations_dir)
+        if "20261215090000_resource_discovery" in migration_names:
+            if not ProxyExtrasDBManager.repair_invalid_indexes(discovery_only=True):
+                raise DiscoveryRepairDeferred
         logger.info(f"Resolving {len(migration_names)} migrations")
         for migration_name in migration_names:
             try:
@@ -915,6 +918,8 @@ class ProxyExtrasDBManager:
     def repair_invalid_indexes(
         lock_timeout: str = "30s",
         repair: "Callable[[psycopg.Connection[tuple[str, str, str]], _InvalidIndex], None] | None" = None,
+        *,
+        discovery_only: bool = False,
     ) -> bool:
         """Rebuild LiteLLM indexes an interrupted CREATE INDEX CONCURRENTLY left
         INVALID (a migration deadlock between replicas is the usual cause; the
@@ -951,7 +956,7 @@ class ProxyExtrasDBManager:
                 with conn.transaction():
                     conn.execute("SET LOCAL statement_timeout = 0")
                     conn.execute(sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(lock_timeout)))
-                    found: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
+                    found: Final = () if discovery_only else ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
                     # Legacy Prisma adoption can record the migration without its partial indexes.
                     missing: Final = conn.execute(MISSING_DISCOVERY_INDEXES_SQL, (schema,)).fetchone()
                 if missing:
@@ -963,7 +968,7 @@ class ProxyExtrasDBManager:
                             return False
                         with conn.transaction():
                             apply_discovery_indexes(conn, schema)
-                            if conn.execute(MISSING_DISCOVERY_INDEXES_SQL, (schema,)).fetchone():
+                            if discovery_only and conn.execute(MISSING_DISCOVERY_INDEXES_SQL, (schema,)).fetchone():
                                 return False
                 if not found:
                     return True
