@@ -1,13 +1,21 @@
 import asyncio
 import os
-from collections.abc import Mapping
+import sys
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from importlib import import_module
+from pathlib import Path
 from typing import Final
+from uuid import UUID
 
 import psycopg
+from fastapi import FastAPI
+from pydantic import TypeAdapter
 
+from .contracts import Name, Provider
 from .database import Store, Unavailable
-from .scans import Claim, Expired, finish, renew
+from .scans import Claim, Expired, claim, finish, purge, renew
 from .supervisor import Dispatch, Outcome, complete_cleanup, run
 
 _ENV: Final = {
@@ -105,3 +113,71 @@ async def _settle(store: Store, work: Claim, outcome: Outcome, *, budget: float 
             delay = min(delay * 2, 1.0)
         else:
             return
+
+
+async def schedule(store: Store) -> None:
+    from litellm._logging import verbose_proxy_logger
+
+    cleanup: Final = asyncio.Event()
+    cleanup.set()
+    loop: Final = asyncio.get_running_loop()
+    while True:
+        try:
+            work = await claim(store)
+            if work:
+                await execute(store, work)
+            if cleanup.is_set():
+                await purge(store)
+                cleanup.clear()
+                loop.call_later(3600, cleanup.set)
+            await asyncio.sleep(0 if work else 5)
+        except Unavailable:
+            await asyncio.sleep(10)
+        except (psycopg.Error, OSError, asyncio.TimeoutError, ValueError, RuntimeError, LookupError) as error:
+            verbose_proxy_logger.warning("Discovery unavailable (%s)", type(error).__name__)
+            await asyncio.sleep(5)
+
+
+def _connection(url: str) -> tuple[str, str | None]:
+    if not hasattr(import_module("litellm_proxy_extras.migration_recovery"), "READY_DISCOVERY_INDEXES_SQL"):
+        from litellm._logging import verbose_proxy_logger
+
+        verbose_proxy_logger.error(
+            "Discovery requires the matching litellm-proxy-extras package with discovery migrations"
+        )
+        raise ImportError("Missing discovery migrations")
+    # Use the migration runner's libpq translation, including its TLS settings.
+    extras: Final = import_module("litellm_proxy_extras.utils")
+    manager: Final[object] = getattr(extras, "ProxyExtrasDBManager", None)
+    strip: Final = TypeAdapter[Callable[[str], str]](Callable[[str], str]).validate_python(
+        getattr(manager, "_strip_prisma_query_params", None)
+    )
+    schema: Final = TypeAdapter[Callable[[str], str | None]](Callable[[str], str | None]).validate_python(
+        getattr(manager, "_prisma_schema_param", None)
+    )
+    return strip(url), schema(url)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI, settings: Mapping[str, object]) -> AsyncGenerator[None, None]:
+    try:
+        installation: Final = UUID(str(settings.get("discovery_installation_id")))
+        identities: Final = TypeAdapter(dict[Name, Provider]).validate_python(settings.get("discovery_identities"))
+        dsn, schema = _connection(os.environ["DATABASE_URL"])
+        if not identities or not dsn:
+            raise ValueError("Missing discovery configuration")
+        if sys.platform != "linux" or not os.access(Path("/proc/self/statm"), os.R_OK):
+            raise ValueError("Missing discovery prerequisites")
+    except (KeyError, ValueError, ImportError, AttributeError):
+        yield
+        return
+    store: Final = Store(dsn, installation, asyncio.Semaphore(2), identities, schema)
+    state: Final = app.state
+    state.discovery = store
+    task: Final = asyncio.create_task(schedule(store))
+    try:
+        yield
+    finally:
+        state.discovery = None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

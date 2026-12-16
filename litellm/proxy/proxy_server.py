@@ -2293,6 +2293,10 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             async with AsyncExitStack() as admin_mcp_stack:
                 try:
                     await admin_mcp_stack.enter_async_context(admin_mcp_lifespan(app))
+                    if prisma_client is not None and general_settings_view().get("enable_resource_discovery") is True:
+                        from litellm.proxy.agent_discovery.scheduler import lifespan as discovery_lifespan
+
+                        await admin_mcp_stack.enter_async_context(discovery_lifespan(app, general_settings_view()))
                     await setup_proxy_callbacks(app, startup_callbacks)
                     gc.freeze()
                     verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
