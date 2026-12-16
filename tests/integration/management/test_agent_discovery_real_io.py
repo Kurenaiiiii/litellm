@@ -10,11 +10,12 @@ from uuid import uuid4
 import psycopg
 import pytest
 from fastapi import FastAPI, HTTPException, Request
+from httpx import ASGITransport, AsyncClient
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.agent_discovery.api import access
+from litellm.proxy.agent_discovery.api import access, router
 from litellm.proxy.agent_discovery.contracts import Agent, Source
 from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Transaction, Unavailable
 from litellm.proxy.agent_discovery.inventory import inventory
@@ -23,6 +24,7 @@ from litellm.proxy.agent_discovery.scans import Claim, claim, finish, purge, ren
 from litellm.proxy.agent_discovery.scheduler import attempt_scan, execute, monitor
 from litellm.proxy.agent_discovery.sources import Edit, create, edit, resolve, stop, sync
 from litellm.proxy.agent_discovery.supervisor import Outcome
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
 pytestmark: Final = pytest.mark.asyncio
 AWS: Final = Source(
@@ -442,6 +444,25 @@ async def test_read_only_admin_can_only_read_discovery(store: Store):
     with pytest.raises(HTTPException) as denied:
         await access(Request({**scope, "method": "POST"}), auth)
     assert denied.value.status_code == 403
+
+
+async def test_fresh_install_api_and_role_checks(store: Store):
+    app: Final = FastAPI()
+    app.include_router(router)
+
+    def sign_in(role: LitellmUserRoles) -> None:
+        assert callable(user_api_key_auth)
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role, user_id="operator")
+
+    sign_in(LitellmUserRoles.PROXY_ADMIN)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/v1/agents/discovery/") as client:
+        disabled: Final = await client.get("sources")
+        assert disabled.status_code == 404
+        assert disabled.headers["cache-control"] == "no-store"
+        app.state.discovery = store
+        async with store.slots, store.slots:
+            assert (await client.get("sources")).status_code == 503
+        assert (await client.get("sources")).json() == {"stopped": False, "sources": []}
 
 
 async def test_initial_renewal_timeout_releases_unused_reservation(store: Store, monkeypatch: pytest.MonkeyPatch):

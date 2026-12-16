@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
 from typing import Annotated, Final, Literal, TypeAlias
 from uuid import UUID
@@ -16,6 +16,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 
 from .database import Conflict, Record, Store, Unavailable, Unconfigured
+from .inventory import health
 
 
 class DiscoveryRoute(APIRoute):
@@ -121,6 +122,13 @@ class DiscoveryInventory(DiscoveryStatus):
     configured: int
     count: int
     next: str | None
+
+
+@router.get("/sources", response_model=DiscoveryStatus)
+async def sources(store: Database) -> Mapping[str, object]:
+    """List the installation's sources, scan results and provider waits."""
+    async with store.transaction(read=True) as tx:
+        return health(tx)
 
 
 class Recovery(BaseModel):
