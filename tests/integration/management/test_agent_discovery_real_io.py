@@ -472,6 +472,30 @@ async def test_fresh_install_api_and_role_checks(store: Store):
         )
         assert set(responses) == {"201", "400", "409", "4XX", "503"}
         assert (await client.post("sources", json=AWS.model_dump())).status_code == 409
+        source_id: Final = Record.model_validate_json(created.content).source_id
+        path: Final = "sources/" + source_id.hex
+        renamed: Final = await client.patch(path, json={"revision": 1, "name": "renamed"})
+        assert renamed.status_code == 200
+        async with store.transaction(read=True) as tx:
+            saved: Final = tx.get(source_id)
+            assert saved == Record.model_validate_json(renamed.content)
+            assert saved.source() == AWS.model_copy(update={"name": "renamed"})
+            assert (saved.state, saved.revision) == ("active", 2)
+        assert (await client.patch(path, json={"revision": 1})).status_code == 409
+        lost: Final = await require_claim(store)
+        recovery: Final = {"pending": str(lost.scan_id), "child_stopped": True, "retry_permitted": True}
+        assert (await client.post(path + "/resolve-wait", json=recovery)).status_code == 409
+        assert await finish(store, lost, failure="crash")
+        recovered: Final = await client.post(path + "/resolve-wait", json=recovery)
+        assert recovered.status_code == 200
+        assert recovered.json() == {"resolved": True}
+        async with store.transaction(read=True) as tx:
+            resolved: Final = tx.get(source_id)
+            assert resolved.pending is None
+            assert resolved.resolved_by == "operator"
+            assert resolved.resolved_at is not None
+            assert resolved.result == "cancelled"
+        assert (await client.post(path + "/resolve-wait", json=recovery)).status_code == 409
 
 
 async def test_initial_renewal_timeout_releases_unused_reservation(store: Store, monkeypatch: pytest.MonkeyPatch):

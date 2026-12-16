@@ -18,7 +18,7 @@ from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from .contracts import Source
 from .database import Conflict, Record, Store, Unavailable, Unconfigured
 from .inventory import health
-from .sources import create
+from .sources import Edit, create, edit, resolve
 
 
 class DiscoveryRoute(APIRoute):
@@ -139,6 +139,12 @@ async def add_source(store: Database, source: Source) -> Record:
     return await create(store, source)
 
 
+@router.patch("/sources/{source_id}")
+async def update_source(store: Database, source_id: UUID, patch: Edit) -> Record:
+    """Edit or retire a source at the expected revision, preserving its last inventory."""
+    return await edit(store, source_id, patch)
+
+
 class Recovery(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     pending: UUID
@@ -151,3 +157,10 @@ class Recovery(BaseModel):
         if value is not True:
             raise ValueError("Explicit confirmation required")
         return True
+
+
+@router.post("/sources/{source_id}/resolve-wait")
+async def resolve_wait(store: Database, auth: Auth, source_id: UUID, body: Recovery) -> Mapping[str, bool]:
+    """Resolve a lost response after confirming child exit and provider permission to retry."""
+    await resolve(store, source_id, body.pending, auth.user_id or "proxy_admin")
+    return {"resolved": True}

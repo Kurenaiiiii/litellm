@@ -21757,6 +21757,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/discovery/sources/{source_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update Source
+         * @description Edit or retire a source at the expected revision, preserving its last inventory.
+         */
+        patch: operations["update_source_v1_agents_discovery_sources__source_id__patch"];
+        trace?: never;
+    };
+    "/v1/agents/discovery/sources/{source_id}/resolve-wait": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolve Wait
+         * @description Resolve a lost response after confirming child exit and provider permission to retry.
+         */
+        post: operations["resolve_wait_v1_agents_discovery_sources__source_id__resolve_wait_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents/identity/providers": {
         parameters: {
             query?: never;
@@ -36630,6 +36670,19 @@ export interface components {
              */
             type?: "message";
         };
+        /** Edit */
+        Edit: {
+            /** Identity Ref */
+            identity_ref?: string | null;
+            /** Interval Seconds */
+            interval_seconds?: number | null;
+            /** Name */
+            name?: string | null;
+            /** Revision */
+            revision: number;
+            /** State */
+            state?: ("active" | "paused" | "retired") | null;
+        };
         /** EffectiveCollection */
         EffectiveCollection: {
             /** Enabled */
@@ -48158,6 +48211,24 @@ export interface components {
             successful_start: string | null;
             /** Sync Requested */
             sync_requested: string | null;
+        };
+        /** Recovery */
+        Recovery: {
+            /**
+             * Child Stopped
+             * @constant
+             */
+            child_stopped: true;
+            /**
+             * Pending
+             * Format: uuid
+             */
+            pending: string;
+            /**
+             * Retry Permitted
+             * @constant
+             */
+            retry_permitted: true;
         };
         /** ReferenceExchangeRates */
         ReferenceExchangeRates: {
@@ -90648,6 +90719,116 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Record"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_source_v1_agents_discovery_sources__source_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Edit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Record"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    resolve_wait_v1_agents_discovery_sources__source_id__resolve_wait_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Recovery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: boolean;
+                    };
                 };
             };
             /** @description Invalid discovery input */
