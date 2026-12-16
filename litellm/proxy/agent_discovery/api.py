@@ -15,8 +15,10 @@ from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAut
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 
+from .contracts import Source
 from .database import Conflict, Record, Store, Unavailable, Unconfigured
 from .inventory import health
+from .sources import create
 
 
 class DiscoveryRoute(APIRoute):
@@ -129,6 +131,12 @@ async def sources(store: Database) -> Mapping[str, object]:
     """List the installation's sources, scan results and provider waits."""
     async with store.transaction(read=True) as tx:
         return health(tx)
+
+
+@router.post("/sources", status_code=201)
+async def add_source(store: Database, source: Source) -> Record:
+    """Schedule the first inventory scan for a cloud scope and deployment identity."""
+    return await create(store, source)
 
 
 class Recovery(BaseModel):

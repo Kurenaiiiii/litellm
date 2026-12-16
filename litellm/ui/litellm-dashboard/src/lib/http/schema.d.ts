@@ -21746,7 +21746,11 @@ export interface paths {
          */
         get: operations["sources_v1_agents_discovery_sources_get"];
         put?: never;
-        post?: never;
+        /**
+         * Add Source
+         * @description Schedule the first inventory scan for a cloud scope and deployment identity.
+         */
+        post: operations["add_source_v1_agents_discovery_sources_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -48078,6 +48082,83 @@ export interface components {
             /** Summary */
             summary?: ("auto" | "concise" | "detailed") | null;
         };
+        /** Record */
+        Record: {
+            /** Account */
+            account?: string | null;
+            /** Attempted */
+            attempted: string | null;
+            /** Crashes */
+            crashes: number;
+            /**
+             * Due
+             * Format: date-time
+             */
+            due: string;
+            /** Error */
+            error: string | null;
+            /** Expires */
+            expires: string | null;
+            /** Failures */
+            failures: number;
+            /** Identity Ref */
+            identity_ref: string;
+            /**
+             * Installation Id
+             * Format: uuid
+             */
+            installation_id: string;
+            /**
+             * Interval Seconds
+             * @default 300
+             */
+            interval_seconds: number;
+            /** Inventory Revision */
+            inventory_revision: number;
+            /** Name */
+            name: string;
+            /** Pending */
+            pending: string | null;
+            /** Project */
+            project?: string | null;
+            /** Project Number */
+            project_number?: string | null;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "aws_agentcore" | "azure_foundry" | "vertex_ai";
+            /** Region */
+            region?: string | null;
+            /** Resolved At */
+            resolved_at: string | null;
+            /** Resolved By */
+            resolved_by: string | null;
+            /** Result */
+            result: ("succeeded" | "failed" | "cancelled") | null;
+            /** Retry After */
+            retry_after: string | null;
+            /** Revision */
+            revision: number;
+            /** Scan Id */
+            scan_id: string | null;
+            /**
+             * Source Id
+             * Format: uuid
+             */
+            source_id: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "active" | "paused" | "retired";
+            /** Successful Finish */
+            successful_finish: string | null;
+            /** Successful Start */
+            successful_start: string | null;
+            /** Sync Requested */
+            sync_requested: string | null;
+        };
         /** ReferenceExchangeRates */
         ReferenceExchangeRates: {
             /**
@@ -52527,6 +52608,31 @@ export interface components {
             reason: string;
             /** User Id */
             user_id: string;
+        };
+        /** Source */
+        Source: {
+            /** Account */
+            account?: string | null;
+            /** Identity Ref */
+            identity_ref: string;
+            /**
+             * Interval Seconds
+             * @default 300
+             */
+            interval_seconds: number;
+            /** Name */
+            name: string;
+            /** Project */
+            project?: string | null;
+            /** Project Number */
+            project_number?: string | null;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "aws_agentcore" | "azure_foundry" | "vertex_ai";
+            /** Region */
+            region?: string | null;
         };
         /** Span */
         Span: {
@@ -90490,6 +90596,58 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DiscoveryStatus"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    add_source_v1_agents_discovery_sources_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Source"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Record"];
                 };
             };
             /** @description Invalid discovery input */

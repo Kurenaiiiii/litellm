@@ -463,6 +463,15 @@ async def test_fresh_install_api_and_role_checks(store: Store):
         async with store.slots, store.slots:
             assert (await client.get("sources")).status_code == 503
         assert (await client.get("sources")).json() == {"stopped": False, "sources": []}
+        assert (await client.post("sources", json={})).status_code == 400
+        created: Final = await client.post("sources", json=AWS.model_dump())
+        assert created.status_code == 201, created.text
+        assert Record.model_validate_json(created.content).source() == AWS
+        responses: Final = TypeAdapter(dict[str, object]).validate_python(
+            app.openapi()["paths"]["/v1/agents/discovery/sources"]["post"]["responses"]
+        )
+        assert set(responses) == {"201", "400", "409", "4XX", "503"}
+        assert (await client.post("sources", json=AWS.model_dump())).status_code == 409
 
 
 async def test_initial_renewal_timeout_releases_unused_reservation(store: Store, monkeypatch: pytest.MonkeyPatch):
