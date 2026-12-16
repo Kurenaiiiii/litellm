@@ -14,6 +14,8 @@ const base = "/v1/agents/discovery";
 const revokedAccess = (error: unknown) => error instanceof ApiError && [401, 403, 404].includes(error.status);
 
 type Inventory = components["schemas"]["DiscoveryInventory"];
+type Agent = Inventory["rows"][number];
+type InventoryPage = Inventory & { source: string; state: "listed" | "missing" };
 
 const filters = {
   agentSource: parseAsString.withDefault(""),
@@ -21,18 +23,36 @@ const filters = {
   agentCursor: parseAsString.withDefault(""),
 };
 
-export function DiscoveredAgents({ token }: { token: string; canWrite: boolean }) {
+const identity = (row: Agent) => JSON.stringify([row.source_id, row.external_id]);
+
+function PreviousResults({ page }: { page: InventoryPage }) {
+  const { t } = useTranslation();
+  return (
+    <p role="status" className="[overflow-wrap:anywhere]">
+      {t("agents.discovery.previous", {
+        source: page.sources.find((s) => s.source_id === page.source)?.name ?? t("agents.discovery.all"),
+        state: t(page.state === "listed" ? "agents.discovery.listed" : "agents.discovery.missing"),
+      })}
+    </p>
+  );
+}
+
+export function DiscoveredAgents({ token, canWrite }: { token: string; canWrite: boolean }) {
   const { t } = useTranslation();
   const [{ agentSource: source, agentState: state, agentCursor: cursor }, setFilters] = useQueryStates(filters);
   const [refresh, setRefresh] = useState(0);
-  const [page, setPage] = useState<Inventory>();
+  const [page, setPage] = useState<InventoryPage>();
+  const [selection, setSelection] = useState("");
   const [notice, setNotice] = useState("");
   const [advancing, setAdvancing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [syncResult, setSyncResult] = useState<{ id: string; message: string }>();
   const [changed, setChanged] = useState(false);
   const [revoked, setRevoked] = useState(false);
 
   function revoke() {
     setPage(undefined);
+    setSelection("");
     setRevoked(true);
   }
 
@@ -57,8 +77,9 @@ export function DiscoveredAgents({ token }: { token: string; canWrite: boolean }
         }
         const data = await client.get<Inventory>(base + "/inventory", { ...options, query });
         if (!signal.aborted) {
-          setPage(data);
+          setPage({ ...data, source, state });
           setNotice("");
+          setSyncResult(undefined);
         }
       } catch (error) {
         if (signal.aborted) return;
@@ -101,8 +122,14 @@ export function DiscoveredAgents({ token }: { token: string; canWrite: boolean }
   function startOver() {
     setNotice("");
     void setFilters({ agentCursor: null });
+    setSelection("");
     setChanged(false);
     setRefresh((value) => value + 1);
+  }
+
+  function changeFilter(filter: { agentSource: string } | { agentState: "missing" | "listed" }) {
+    void setFilters(filter);
+    startOver();
   }
 
   function nextPage() {
@@ -112,10 +139,27 @@ export function DiscoveredAgents({ token }: { token: string; canWrite: boolean }
     } else {
       void setFilters({ agentCursor: page?.next ?? null });
     }
+    setSelection("");
+  }
+
+  async function sync(id: string) {
+    setBusy(true);
+    setSyncResult(undefined);
+    try {
+      const data = await client.post<components["schemas"]["SyncQueued"]>(base + "/sources/" + id + "/sync", {
+        accessToken: token,
+      });
+      setSyncResult({ id, message: t("agents.discovery.queued", { time: data.eligible }) });
+    } catch (error) {
+      if (revokedAccess(error)) return revoke();
+      setSyncResult({ id, message: t("agents.discovery.unavailable") });
+    } finally {
+      setBusy(false);
+    }
   }
 
   function coverage() {
-    if (!page) return t("agents.discovery.loading");
+    if (!page || previous) return t("agents.discovery.loading");
     if (!page.covered && page.configured) {
       return t(page.rows.length ? "agents.discovery.staleInventory" : "agents.discovery.noFreshResults");
     }
@@ -127,13 +171,66 @@ export function DiscoveredAgents({ token }: { token: string; canWrite: boolean }
   }
 
   if (revoked) return <p role="alert">{t("agents.discovery.revoked")}</p>;
+  const previous = page && (page.source !== source || page.state !== state) ? page : undefined;
+  const restartRequired = Boolean(previous) || changed;
   const showPagination = page && (page.next || cursor);
   return (
     <section className="space-y-4">
-      <Button variant="outline" onClick={startOver}>
-        {t("agents.discovery.refresh")}
-      </Button>
+      <div className="flex flex-wrap gap-3">
+        <select
+          className="min-w-0 max-w-full"
+          aria-label={t("agents.discovery.source")}
+          value={source}
+          onChange={(event) => changeFilter({ agentSource: event.target.value })}
+        >
+          <option value="">{t("agents.discovery.all")}</option>
+          {page?.sources.map((s) => (
+            <option value={s.source_id} key={s.source_id}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label={t("agents.discovery.status")}
+          value={state}
+          onChange={(event) => changeFilter({ agentState: event.target.value === "missing" ? "missing" : "listed" })}
+        >
+          <option value="listed">{t("agents.discovery.listed")}</option>
+          <option value="missing">{t("agents.discovery.missing")}</option>
+        </select>
+        <Button variant="outline" onClick={startOver}>
+          {t("agents.discovery.refresh")}
+        </Button>
+      </div>
       <p role="status">{notice || coverage()}</p>
+      {page?.sources
+        .filter((s) => !source || source === s.source_id)
+        .map((s) => (
+          <div key={s.source_id} className="flex flex-wrap items-center gap-3 break-all">
+            <strong>{s.name}</strong>
+            <span>{s.scope}</span>
+            {(s.unknown_wait || s.stale) && <span>{s.unknown_wait ? t("agents.discovery.wait") : s.stale}</span>}
+            {s.scanning && <span>{t("agents.discovery.scanning")}</span>}
+            {s.successful_start && (
+              <span>
+                {s.successful_start} / {s.successful_finish}
+              </span>
+            )}
+            {s.quota_deadline && <span>{t("agents.discovery.retry", { time: s.quota_deadline })}</span>}
+            {syncResult?.id === s.source_id && <span role="status">{syncResult.message}</span>}
+            {canWrite && s.state === "active" && (
+              <Button
+                aria-label={`${t("agents.discovery.sync")} ${s.name}`}
+                disabled={busy || page.stopped || s.unknown_wait}
+                focusableWhenDisabled={busy}
+                onClick={() => sync(s.source_id)}
+              >
+                {t("agents.discovery.sync")}
+              </Button>
+            )}
+          </div>
+        ))}
+      {previous && <PreviousResults page={previous} />}
       {page && (
         <table className="w-full table-fixed text-left [overflow-wrap:anywhere]">
           <thead>
@@ -145,8 +242,22 @@ export function DiscoveredAgents({ token }: { token: string; canWrite: boolean }
           </thead>
           <tbody>
             {page.rows.map((row) => (
-              <tr key={JSON.stringify([row.source_id, row.external_id])}>
-                <td>{row.name}</td>
+              <tr key={identity(row)}>
+                <td>
+                  <details
+                    open={selection === identity(row)}
+                    onToggle={(event) => {
+                      if (event.currentTarget.open) setSelection(identity(row));
+                      else setSelection((old) => (old === identity(row) ? "" : old));
+                    }}
+                  >
+                    <summary>{row.name}</summary>
+                    <p>{row.external_id}</p>
+                    <p>{row.version}</p>
+                    <p>{t("agents.discovery.seen", { start: row.first_seen, end: row.last_seen })}</p>
+                    {row.missing_since && <p>{t("agents.discovery.since", { time: row.missing_since })}</p>}
+                  </details>
+                </td>
                 <td>{page.sources.find((s) => s.source_id === row.source_id)?.name}</td>
                 <td>{row.registration}</td>
               </tr>
@@ -157,7 +268,7 @@ export function DiscoveredAgents({ token }: { token: string; canWrite: boolean }
       {page?.rows.length === 0 && page.covered === page.configured && <p>{t("agents.discovery.empty")}</p>}
       {showPagination && (
         <Button
-          disabled={changed || advancing || !page.next}
+          disabled={restartRequired || advancing || !page.next}
           focusableWhenDisabled={advancing || !page.next}
           onClick={nextPage}
         >
