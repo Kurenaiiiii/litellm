@@ -1,5 +1,7 @@
 # Cloud agent inventory
 
+A proxy administrator can open **Agents > Discovered** to compare cloud listings with LiteLLM registrations. Each source covers one scope visible to one cloud identity. An exact registration match shows its LiteLLM names. An unresolved registration or incomplete scan can produce **Unknown**. Scans read provider metadata only. They never invoke agents or create registrations.
+
 ## Set up the proxy
 
 Install the matching `litellm-proxy-extras` wheel from the proxy's pinned dependencies. Version 0.4.127 lacks the discovery migrations. Before upgrading a cluster that uses `--use_prisma_db_push`, set `DISABLE_SCHEMA_UPDATE=true` on all older workers and disable their schema jobs. If you set `general_settings.disable_prisma_schema_update` in your config, set it to `true` too. It overrides the environment variable. An older schema push can drop both discovery tables, including provider waits. Run migrations from the new image only.
