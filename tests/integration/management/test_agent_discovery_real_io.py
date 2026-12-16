@@ -11,6 +11,7 @@ import pytest
 
 from litellm.proxy.agent_discovery.contracts import Agent, Source
 from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Unavailable
+from litellm.proxy.agent_discovery.registration import registration, registrations
 from litellm.proxy.agent_discovery.scans import Claim, claim, finish, purge, renew
 from litellm.proxy.agent_discovery.sources import Edit, create, edit, resolve, stop, sync
 
@@ -409,6 +410,43 @@ async def test_isolation_between_installations_and_resource_types(store: Store, 
             )
         ).fetchone()
         assert row == {"name": "server", "missing_since": None}
+
+
+async def test_config_order_and_database_overrides_match_effective_agents(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+):
+    from psycopg.types.json import Jsonb
+
+    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+
+    arn: Final = AWS.runtime_prefix + "Billing-abcdefghij"
+    target: Final = {"model": "bedrock/agentcore/" + arn}
+    staging: Final = {"model": "bedrock/agentcore/" + arn.replace("us-east-1", "us-east-2")}
+    configured: Final = {"agent_name": "Support", "agent_card_params": {"name": "Billing"}, "litellm_params": target}
+    monkeypatch.setattr(
+        global_agent_registry,
+        "config_agents",
+        (configured, {**configured, "litellm_params": staging}, {"agent_name": "Skipped", "litellm_params": target}),
+    )
+    async with store.transaction(setup=True) as tx:
+        await tx.db.execute(
+            """CREATE TEMP TABLE "LiteLLM_AgentsTable" (
+            agent_id text, agent_name text, litellm_params jsonb, agent_card_params jsonb DEFAULT '{}',
+            execution_mode text DEFAULT 'autonomous')"""
+        )
+        assert registration(AWS, arn, await registrations(tx.db), True) == "Registered as Support"
+        await tx.db.execute(
+            """INSERT INTO "LiteLLM_AgentsTable" (agent_id,agent_name,litellm_params)
+            VALUES ('first','Support',%s),('second','Database',%s)""",
+            (Jsonb(staging), Jsonb(target)),
+        )
+        assert registration(AWS, arn, await registrations(tx.db), True) == "Registered as Database"
+        await tx.db.execute("""UPDATE "LiteLLM_AgentsTable" SET execution_mode='future_mode'""")
+        targets: Final = await registrations(tx.db)
+        assert registration(AWS, arn, targets, True) == "Unknown. Unresolved registration"
+        assert registration(AWS, arn + "other", targets, True) == "No matching registration"
+        await tx.db.execute('ALTER TABLE pg_temp."LiteLLM_AgentsTable" RENAME COLUMN agent_id TO old_id')
+        assert registration(AWS, arn, await registrations(tx.db), True) == "Unknown. Registration lookup unavailable"
 
 
 async def test_expired_shared_wait_preserves_eligibility_order(store: Store):
