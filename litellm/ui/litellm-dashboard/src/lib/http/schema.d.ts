@@ -21733,6 +21733,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/discovery/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume
+         * @description Resume scheduling eligible sources while respecting outstanding provider waits.
+         */
+        post: operations["resume_v1_agents_discovery_resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents/discovery/sources": {
         parameters: {
             query?: never;
@@ -21791,6 +21811,26 @@ export interface paths {
          * @description Resolve a lost response after confirming child exit and provider permission to retry.
          */
         post: operations["resolve_wait_v1_agents_discovery_sources__source_id__resolve_wait_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agents/discovery/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Halt
+         * @description Stop scanning on all replicas of this installation and cancel pending sync requests.
+         */
+        post: operations["halt_v1_agents_discovery_stop_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -36412,6 +36452,11 @@ export interface components {
             /** Url */
             url: string;
         };
+        /**
+         * DiscoveryCommand
+         * @description An optional empty object. The URL identifies the command and its target.
+         */
+        DiscoveryCommand: Record<string, never>;
         /**
          * DiscoveryMode
          * @description How to locate the upstream agent card.
@@ -53481,6 +53526,17 @@ export interface components {
         SupportedEndpointsResponse: {
             /** Endpoints */
             endpoints: components["schemas"]["SupportedEndpoint"][];
+        };
+        /** Switch */
+        Switch: {
+            /** Actor */
+            actor?: string | null;
+            /** Resumed At */
+            resumed_at?: string | null;
+            /** Stopped */
+            stopped: boolean;
+            /** Stopped At */
+            stopped_at?: string | null;
         };
         /**
          * TagActiveUsersResponse
@@ -90651,6 +90707,58 @@ export interface operations {
             };
         };
     };
+    resume_v1_agents_discovery_resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DiscoveryCommand"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Switch"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     sources_v1_agents_discovery_sources_get: {
         parameters: {
             query?: never;
@@ -90829,6 +90937,58 @@ export interface operations {
                     "application/json": {
                         [key: string]: boolean;
                     };
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    halt_v1_agents_discovery_stop_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DiscoveryCommand"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Switch"];
                 };
             };
             /** @description Invalid discovery input */

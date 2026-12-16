@@ -16,9 +16,9 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 
 from .contracts import Source
-from .database import Conflict, Record, Store, Unavailable, Unconfigured
+from .database import Conflict, Record, Store, Switch, Unavailable, Unconfigured
 from .inventory import health
-from .sources import Edit, create, edit, resolve
+from .sources import Edit, create, edit, resolve, stop
 
 
 class DiscoveryRoute(APIRoute):
@@ -143,6 +143,18 @@ async def add_source(store: Database, source: Source) -> Record:
 async def update_source(store: Database, source_id: UUID, patch: Edit) -> Record:
     """Edit or retire a source at the expected revision, preserving its last inventory."""
     return await edit(store, source_id, patch)
+
+
+@router.post("/stop")
+async def halt(store: Database, auth: Auth, command: DiscoveryCommand | None = None) -> Switch:
+    """Stop scanning on all replicas of this installation and cancel pending sync requests."""
+    return await stop(store, True, auth.user_id or "proxy_admin")
+
+
+@router.post("/resume")
+async def resume(store: Database, auth: Auth, command: DiscoveryCommand | None = None) -> Switch:
+    """Resume scheduling eligible sources while respecting outstanding provider waits."""
+    return await stop(store, False, auth.user_id or "proxy_admin")
 
 
 class Recovery(BaseModel):

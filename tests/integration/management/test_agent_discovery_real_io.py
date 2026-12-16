@@ -496,6 +496,8 @@ async def test_fresh_install_api_and_role_checks(store: Store):
             assert resolved.resolved_at is not None
             assert resolved.result == "cancelled"
         assert (await client.post(path + "/resolve-wait", json=recovery)).status_code == 409
+        assert (await client.post("stop")).json()["stopped"] is True
+        assert (await client.post("resume")).json()["stopped"] is False
 
 
 async def test_initial_renewal_timeout_releases_unused_reservation(store: Store, monkeypatch: pytest.MonkeyPatch):

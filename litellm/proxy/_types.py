@@ -566,6 +566,8 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/discovery/sources",
         "/v1/agents/discovery/sources/{source_id}",
         "/v1/agents/discovery/sources/{source_id}/resolve-wait",
+        "/v1/agents/discovery/stop",
+        "/v1/agents/discovery/resume",
         "/v1/agents",
         "/v1/agents/{agent_id}",
         "/v1/agents/make_public",
