@@ -126,6 +126,7 @@ async def test_transaction_uses_utc_for_lease_arithmetic(store: Store):
 
 class InventoryPage(TypedDict):
     stopped: ReadOnly[bool]
+    covered: ReadOnly[int]
     count: ReadOnly[int]
     snapshot: ReadOnly[str]
     next: ReadOnly[str | None]
@@ -501,6 +502,30 @@ async def test_fresh_install_api_and_role_checks(store: Store):
         assert (await client.post("stop")).json()["stopped"] is True
         assert (await client.post(path + "/sync")).status_code == 409
         assert (await client.post("resume")).json()["stopped"] is False
+        assert (await client.post(path + "/sync")).status_code == 202
+        assert (await client.get("inventory?state=invalid")).status_code == 400
+        assert (await client.get(f"inventory?source_id={uuid4()}")).status_code == 404
+        sign_in(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+        for method, url in [
+            ("POST", "stop"),
+            ("POST", "resume"),
+            ("POST", "sources"),
+            ("PATCH", path),
+            ("POST", path + "/sync"),
+            ("POST", path + "/resolve-wait"),
+        ]:
+            response = await client.request(method, url)
+            assert response.status_code == 403
+            assert response.headers["cache-control"] == "no-store"
+        assert await finish(store, await require_claim(store), agents=ROWS)
+        listing: Final = await client.get("inventory")
+        assert listing.status_code == 200
+        assert listing.headers["cache-control"] == "no-store"
+        assert listing.json()["sources"][0]["scope"] == AWS.scope
+        assert listing.json()["rows"][0]["external_id"] == "000"
+        assert listing.json()["count"] == len(ROWS)
+        sign_in(LitellmUserRoles.INTERNAL_USER)
+        assert (await client.get("sources")).status_code == 403
 
 
 async def test_initial_renewal_timeout_releases_unused_reservation(store: Store, monkeypatch: pytest.MonkeyPatch):
@@ -898,6 +923,21 @@ async def test_expired_scan_cannot_publish_or_release_a_newer_wait(store: Store)
         await sync(store, source.source_id)
     await resolve(store, source.source_id, other.scan_id, "operator")
     assert await sync(store, source.source_id)
+
+
+async def test_resume_needs_a_new_success_to_restore_coverage(store: Store) -> None:
+    source: Final = await create(store, AWS)
+    assert await finish(store, await require_claim(store), agents=ROWS)
+    assert (await page(store))["covered"] == 1
+    await stop(store, True, "operator")
+    await stop(store, False, "operator")
+    restart: Final = replace(store, slots=asyncio.Semaphore(2))
+    resumed: Final = await page(restart)
+    assert resumed["sources"][0]["result"] == "succeeded"
+    assert (resumed["covered"], resumed["count"], resumed["rows"][0]["registration"]) == (0, 0, "Unknown. Stale source")
+    await sync(restart, source.source_id)
+    assert await finish(restart, await require_claim(restart), agents=ROWS)
+    assert (await page(store))["covered"] == 1
 
 
 async def test_stop_before_source_setup_survives_restart(store: Store):

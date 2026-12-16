@@ -5,7 +5,7 @@ from typing import Annotated, Final, Literal, TypeAlias
 from uuid import UUID
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -17,7 +17,7 @@ from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 
 from .contracts import Source
 from .database import Conflict, Record, Store, Switch, Unavailable, Unconfigured
-from .inventory import health
+from .inventory import health, inventory
 from .sources import Edit, create, edit, resolve, stop, sync
 
 
@@ -182,3 +182,15 @@ async def resolve_wait(store: Database, auth: Auth, source_id: UUID, body: Recov
     """Resolve a lost response after confirming child exit and provider permission to retry."""
     await resolve(store, source_id, body.pending, auth.user_id or "proxy_admin")
     return {"resolved": True}
+
+
+@router.get("/inventory", response_model=DiscoveryInventory)
+async def read_inventory(
+    store: Database,
+    source_id: UUID | None = None,
+    state: Literal["listed", "missing"] = "listed",
+    cursor: str | None = Query(default=None, min_length=1, max_length=8192),
+) -> Mapping[str, object]:
+    """Read up to 25 agents and their registration matches from a consistent inventory snapshot."""
+    async with store.transaction(read=True) as tx:
+        return await inventory(tx, source_id, state == "missing", cursor)

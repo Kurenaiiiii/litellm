@@ -21733,6 +21733,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/discovery/inventory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Inventory
+         * @description Read up to 25 agents and their registration matches from a consistent inventory snapshot.
+         */
+        get: operations["read_inventory_v1_agents_discovery_inventory_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents/discovery/resume": {
         parameters: {
             query?: never;
@@ -36472,11 +36492,58 @@ export interface components {
             /** Url */
             url: string;
         };
+        /** DiscoveredAgent */
+        DiscoveredAgent: {
+            /** External Id */
+            external_id: string;
+            /**
+             * First Seen
+             * Format: date-time
+             */
+            first_seen: string;
+            /**
+             * Last Seen
+             * Format: date-time
+             */
+            last_seen: string;
+            /** Missing Since */
+            missing_since: string | null;
+            /** Name */
+            name: string;
+            /** Registration */
+            registration: string;
+            /**
+             * Source Id
+             * Format: uuid
+             */
+            source_id: string;
+            /** Version */
+            version: string | null;
+        };
         /**
          * DiscoveryCommand
          * @description An optional empty object. The URL identifies the command and its target.
          */
         DiscoveryCommand: Record<string, never>;
+        /** DiscoveryInventory */
+        DiscoveryInventory: {
+            /** Configured */
+            configured: number;
+            /** Count */
+            count: number;
+            /** Covered */
+            covered: number;
+            /** Next */
+            next: string | null;
+            /** Rows */
+            rows: components["schemas"]["DiscoveredAgent"][];
+            /** Snapshot */
+            snapshot: string;
+            /** Sources */
+            sources: components["schemas"]["DiscoverySourceHealth"][];
+            /** Stopped */
+            stopped: boolean;
+        };
         /**
          * DiscoveryMode
          * @description How to locate the upstream agent card.
@@ -90732,6 +90799,58 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    read_inventory_v1_agents_discovery_inventory_get: {
+        parameters: {
+            query?: {
+                source_id?: string | null;
+                state?: "listed" | "missing";
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoveryInventory"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
