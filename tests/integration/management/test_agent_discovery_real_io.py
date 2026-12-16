@@ -9,9 +9,12 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.agent_discovery.api import access
 from litellm.proxy.agent_discovery.contracts import Agent, Source
 from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Transaction, Unavailable
 from litellm.proxy.agent_discovery.inventory import inventory
@@ -425,6 +428,20 @@ async def test_cleanup_purges_at_most_500_rows_and_invalidates_missing_page(stor
     await purge(store)
     assert (await page(store, missing=True))["count"] == 0
     assert (await page(store))["rows"][0]["external_id"] == "0"
+
+
+async def test_read_only_admin_can_only_read_discovery(store: Store):
+    app: Final = FastAPI()
+    app.state.discovery = store
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, user_id="viewer")
+    scope: Final = {"type": "http", "app": app}
+    await scan(store, await create(store, AWS), ROWS)
+    reader: Final = await access(Request({**scope, "method": "GET"}), auth)
+    assert reader is store
+    assert (await page(reader))["count"] == len(ROWS)
+    with pytest.raises(HTTPException) as denied:
+        await access(Request({**scope, "method": "POST"}), auth)
+    assert denied.value.status_code == 403
 
 
 async def test_initial_renewal_timeout_releases_unused_reservation(store: Store, monkeypatch: pytest.MonkeyPatch):
