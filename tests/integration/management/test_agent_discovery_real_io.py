@@ -1,6 +1,6 @@
 import asyncio
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Final
@@ -8,9 +8,12 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy.agent_discovery.contracts import Agent, Source
 from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Unavailable
+from litellm.proxy.agent_discovery.inventory import inventory
 from litellm.proxy.agent_discovery.registration import registration, registrations
 from litellm.proxy.agent_discovery.scans import Claim, claim, finish, purge, renew
 from litellm.proxy.agent_discovery.sources import Edit, create, edit, resolve, stop, sync
@@ -113,6 +116,21 @@ async def test_transaction_uses_utc_for_lease_arithmetic(store: Store):
         assert (start + timedelta(seconds=30)).timestamp() - start.timestamp() == 30
 
 
+class InventoryPage(TypedDict):
+    stopped: ReadOnly[bool]
+    count: ReadOnly[int]
+    snapshot: ReadOnly[str]
+    next: ReadOnly[str | None]
+    rows: ReadOnly[Sequence[Mapping[str, object]]]
+    sources: ReadOnly[Sequence[Mapping[str, object]]]
+
+
+async def page(store: Store, cursor: str | None = None, missing: bool = False) -> InventoryPage:
+    async with store.transaction(read=True) as tx:
+        result: Final = await inventory(tx, None, missing, cursor)
+        return TypeAdapter(InventoryPage).validate_python(result, strict=True)
+
+
 async def require_claim(store: Store) -> Claim:
     work: Final = await claim(store)
     assert work is not None
@@ -197,6 +215,7 @@ async def test_claim_fencing_survives_stop_resume_and_late_throttling(store: Sto
         deadline: Final = tx.get(first.source_id).retry_after
         assert deadline is not None and deadline > tx.now
         assert all(not r.sync_requested and not r.pending for r in tx.records)
+    assert (await page(store))["rows"] == []
 
 
 async def test_lost_wait_blocks_alias_but_another_quota_proceeds(store: Store):
@@ -341,6 +360,70 @@ async def test_complete_publication_and_retention_before_inventory_reads(store: 
         assert await left.fetchall() == [{"external_id": "000"}]
 
 
+async def test_snapshot_pins_membership_and_metadata_but_not_observation_time(store: Store):
+    source: Final = await create(store, AWS)
+    await scan(store, source, ROWS)
+    first: Final = await page(store)
+    assert first["count"] == 51
+    await scan(store, source, ROWS)
+    second: Final = await page(store, first["next"])
+    last: Final = await page(store, second["next"])
+    assert [len(p["rows"]) for p in (first, second, last)] == [25, 25, 1]
+    assert last["next"] is None
+    assert [r["external_id"] for r in (*first["rows"], *second["rows"], *last["rows"])] == [a.external_id for a in ROWS]
+    await scan(store, source, (Agent(external_id="000", name="new"), *ROWS[1:]))
+    await scan(store, source, ROWS)
+    with pytest.raises(Conflict):
+        await page(store, first["next"])
+
+
+async def test_failed_scan_preserves_inventory_then_empty_and_return_preserve_first_seen(store: Store):
+    source: Final = await create(store, AWS)
+    await scan(store, source, ROWS)
+    before: Final = await page(store)
+    await sync(store, source.source_id)
+    assert await finish(store, await require_claim(store), failure="invalid", receipt=True)
+    failed: Final = await page(store)
+    assert failed["count"] == 0
+    assert failed["snapshot"] == before["snapshot"]
+    assert failed["rows"][0]["last_seen"] == before["rows"][0]["last_seen"]
+    await scan(store, source, ())
+    assert (await page(store))["rows"] == []
+    assert (await page(store, missing=True))["count"] == 51
+    await scan(store, source, ROWS[:1])
+    assert (await page(store))["rows"][0]["first_seen"] == before["rows"][0]["first_seen"]
+    async with store.transaction() as tx:
+        await tx.db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoveryInventory" SET missing_since=clock_timestamp()-interval '31 days' WHERE source_id=%s AND missing_since IS NOT NULL""",
+            (source.source_id,),
+        )
+    await purge(store)
+    assert (await page(store, missing=True))["count"] == 0
+    assert (await page(store))["count"] == 1
+
+
+async def test_cleanup_purges_at_most_500_rows_and_invalidates_missing_page(store: Store):
+    source: Final = await create(store, AWS)
+    rows: Final = tuple(Agent(external_id=str(i), name="Billing") for i in range(502))
+    await scan(store, source, rows)
+    await scan(store, source, ())
+    async with store.transaction() as tx:
+        await tx.db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoveryInventory"
+               SET missing_since=clock_timestamp()-interval '31 days' WHERE source_id=%s""",
+            (source.source_id,),
+        )
+    await scan(store, source, rows[:1])
+    cursor: Final = (await page(store, missing=True))["next"]
+    await purge(store)
+    with pytest.raises(Conflict):
+        await page(store, cursor, missing=True)
+    assert (await page(store, missing=True))["count"] == 1
+    await purge(store)
+    assert (await page(store, missing=True))["count"] == 0
+    assert (await page(store))["rows"][0]["external_id"] == "0"
+
+
 async def test_sync_flood_preserves_the_first_pending_request(store: Store):
     source: Final = await create(store, AWS)
     work: Final = await require_claim(store)
@@ -351,6 +434,44 @@ async def test_sync_flood_preserves_the_first_pending_request(store: Store):
     assert followup.record.source_id == source.source_id
     assert await finish(store, followup, agents=())
     assert await claim(store) is None
+
+
+async def test_expired_scan_cannot_publish_or_release_a_newer_wait(store: Store):
+    source: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    async with store.transaction() as tx:
+        await tx.db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoverySource" SET expires=clock_timestamp()-interval '1 second' WHERE source_id=%s""",
+            (source.source_id,),
+        )
+    assert not await renew(store, work)
+    assert not await finish(store, work, agents=ROWS)
+    assert (await page(store))["rows"] == []
+    await sync(store, source.source_id)
+    other: Final = await require_claim(store)
+    assert other.scan_id != work.scan_id
+    assert not await finish(store, work, failure="throttled", wait=90, receipt=True)
+    assert await finish(store, other, failure="timeout", receipt=False)
+    blocked: Final = (await page(store))["sources"][0]
+    assert blocked["unknown_wait"] and blocked["pending"] == other.scan_id
+    with pytest.raises(Conflict):
+        await sync(store, source.source_id)
+    await resolve(store, source.source_id, other.scan_id, "operator")
+    assert await sync(store, source.source_id)
+
+
+async def test_stop_before_source_setup_survives_restart(store: Store):
+    assert (await stop(store, True, "operator")).stopped
+    first: Final = await create(store, AWS)
+    restart: Final = replace(store, slots=asyncio.Semaphore(2))
+    assert await claim(restart) is None
+    assert (await page(restart))["stopped"]
+    await stop(restart, False, "operator")
+    work: Final = await require_claim(restart)
+    assert work.record.source_id == first.source_id
+    assert await finish(restart, work, failure="limit", receipt=False)
+    source: Final = (await page(store))["sources"][0]
+    assert source["state"] == "paused" and source["unknown_wait"]
 
 
 async def test_other_resource_claim_blocks_dispatch_until_expiry(store: Store):
@@ -401,6 +522,8 @@ async def test_isolation_between_installations_and_resource_types(store: Store, 
         )
     assert await finish(store, work, agents=ROWS)
     assert await finish(other, independent, agents=())
+    assert (await page(other))["rows"] == []
+    assert (await page(store))["count"] == 51
     await scan(store, first, ())
     async with store.transaction(read=True) as tx:
         row: Final = await (
@@ -410,6 +533,23 @@ async def test_isolation_between_installations_and_resource_types(store: Store, 
             )
         ).fetchone()
         assert row == {"name": "server", "missing_since": None}
+
+
+async def test_publication_rollback_preserves_claim_and_history(store: Store):
+    first: Final = await create(store, AWS)
+    await scan(store, first, ROWS)
+    before: Final = await page(store)
+    await sync(store, first.source_id)
+    work: Final = await require_claim(store)
+    import psycopg
+
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        await finish(store, work, agents=(ROWS[0], ROWS[0]))
+    after: Final = await page(store)
+    assert after["rows"] == before["rows"]
+    assert after["snapshot"] == before["snapshot"]
+    assert await renew(store, work)
+    assert await finish(store, work, failure="invalid", receipt=True)
 
 
 async def test_config_order_and_database_overrides_match_effective_agents(
