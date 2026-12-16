@@ -90,7 +90,7 @@ def test_push_restores_migration_indexes_in_selected_schema(
 
 
 @pytest.mark.parametrize(
-    "initial", ["prior", "drift", "indexed", "missing", "wrong_claim", "wrong_predicate", "duplicates"]
+    "initial", ["prior", "source_only", "drift", "indexed", "missing", "wrong_claim", "wrong_predicate", "duplicates"]
 )
 def test_default_adoption_only_records_verified_migrations(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, initial: str
@@ -115,11 +115,23 @@ def test_default_adoption_only_records_verified_migrations(
                     ProxyExtrasDBManager.setup_database(True, True)
                 assert db.execute("SELECT to_regclass('_prisma_migrations')").fetchone() == (None,)
                 return
-            if initial == "prior":
+            if initial == "source_only":
+                db.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier("LiteLLM_ResourceDiscoveryInventory")))
+            if initial == "duplicates":
+                installation: Final = uuid4()
+                insert_source(db, installation, "duplicate", "east")
+                insert_source(db, installation, "duplicate", "west")
+                accepted, refusal = ProxyExtrasDBManager.migration_dry_run_summary()
+                assert not accepted and "discovery_name" in refusal
+                assert db.execute(
+                    "SELECT to_regclass('discovery_claim'), to_regclass('_prisma_migrations')"
+                ).fetchone() == (None, None)
+                return
+            if initial in ("prior", "source_only"):
                 ok, report = ProxyExtrasDBManager.migration_dry_run_summary()
                 assert ok, report
-                assert "20261215090000_resource_discovery:" in report
-                assert "1 pending migration(s)" in report
+                assert ("20261215090000_resource_discovery:" in report) == (initial == "prior")
+                assert "20261215090100_resource_discovery_inventory:" in report
                 assert db.execute("SELECT to_regclass('_prisma_migrations')").fetchone() == (None,)
                 assert db.execute("""SELECT to_regclass('"LiteLLM_ResourceDiscoveryInventory"')""").fetchone() == (
                     None,
@@ -127,7 +139,7 @@ def test_default_adoption_only_records_verified_migrations(
                 source = db.execute(
                     """SELECT to_regclass('"LiteLLM_ResourceDiscoverySource"') IS NOT NULL"""
                 ).fetchone()
-                assert source == (False,)
+                assert source == (initial == "source_only",)
                 assert db.execute("SELECT to_regclass('discovery_name')").fetchone() == (None,)
             if initial in ("wrong_claim", "wrong_predicate"):
                 db.execute(
@@ -166,3 +178,28 @@ def test_default_adoption_only_records_verified_migrations(
             ).fetchone() == (3,)
         finally:
             db.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+def test_inventory_key_includes_source_resource_type_and_external_id() -> None:
+    with psycopg.connect(os.environ["DATABASE_URL"]) as db:
+        db.execute(SOURCE.read_bytes())
+        migration: Final = MIGRATIONS / "20261215090100_resource_discovery_inventory/migration.sql"
+        db.execute(migration.read_bytes())
+        installation: Final = uuid4()
+        first: Final = insert_source(db, installation, "sales", "east")
+        second: Final = insert_source(db, installation, "billing", "west")
+        insert: Final = """INSERT INTO "LiteLLM_ResourceDiscoveryInventory"
+            (source_id, resource_type, external_id, name, first_seen, last_seen)
+            VALUES (%s, %s, %s, 'test', now(), now())"""
+        for source, kind, agent in (
+            (first, "agent", "one"),
+            (first, "agent", "two"),
+            (first, "other", "one"),
+            (second, "agent", "one"),
+        ):
+            assert db.execute(insert, (source, kind, agent)).rowcount == 1
+        db.execute(migration.read_bytes())
+        with pytest.raises(psycopg.errors.UniqueViolation), db.transaction():
+            db.execute(insert, (first, "agent", "one"))
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), db.transaction():
+            db.execute('DELETE FROM "LiteLLM_ResourceDiscoverySource" WHERE source_id=%s', (first,))
