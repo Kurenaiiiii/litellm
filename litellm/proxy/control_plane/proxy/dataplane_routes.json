@@ -856,6 +856,7 @@
 {"path": "/v1/agents/discovery/sources", "methods": ["POST"], "category": "management"},
 {"path": "/v1/agents/discovery/sources/{source_id}", "methods": ["PATCH"], "category": "management"},
 {"path": "/v1/agents/discovery/sources/{source_id}/resolve-wait", "methods": ["POST"], "category": "management"},
+{"path": "/v1/agents/discovery/sources/{source_id}/sync", "methods": ["POST"], "category": "management"},
 {"path": "/v1/agents/discovery/stop", "methods": ["POST"], "category": "management"},
 {"path": "/v1/agents/identity/providers", "methods": ["GET"], "category": "management"},
 {"path": "/v1/agents/identity/providers/okta", "methods": ["GET"], "category": "management"},

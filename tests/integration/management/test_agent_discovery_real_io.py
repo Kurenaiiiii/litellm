@@ -463,6 +463,7 @@ async def test_fresh_install_api_and_role_checks(store: Store):
         async with store.slots, store.slots:
             assert (await client.get("sources")).status_code == 503
         assert (await client.get("sources")).json() == {"stopped": False, "sources": []}
+        assert (await client.post(f"sources/{uuid4()}/sync")).status_code == 404
         assert (await client.post("sources", json={})).status_code == 400
         created: Final = await client.post("sources", json=AWS.model_dump())
         assert created.status_code == 201, created.text
@@ -496,7 +497,9 @@ async def test_fresh_install_api_and_role_checks(store: Store):
             assert resolved.resolved_at is not None
             assert resolved.result == "cancelled"
         assert (await client.post(path + "/resolve-wait", json=recovery)).status_code == 409
+        assert (await client.post(path + "/sync")).status_code == 202
         assert (await client.post("stop")).json()["stopped"] is True
+        assert (await client.post(path + "/sync")).status_code == 409
         assert (await client.post("resume")).json()["stopped"] is False
 
 

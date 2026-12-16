@@ -21817,6 +21817,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/discovery/sources/{source_id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Queue
+         * @description Queue one scan and return its earliest eligible time. Repeated requests coalesce.
+         */
+        post: operations["queue_v1_agents_discovery_sources__source_id__sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents/discovery/stop": {
         parameters: {
             query?: never;
@@ -53537,6 +53557,14 @@ export interface components {
             stopped: boolean;
             /** Stopped At */
             stopped_at?: string | null;
+        };
+        /** SyncQueued */
+        SyncQueued: {
+            /**
+             * Eligible
+             * Format: date-time
+             */
+            eligible: string;
         };
         /**
          * TagActiveUsersResponse
@@ -90937,6 +90965,60 @@ export interface operations {
                     "application/json": {
                         [key: string]: boolean;
                     };
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    queue_v1_agents_discovery_sources__source_id__sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DiscoveryCommand"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncQueued"];
                 };
             };
             /** @description Invalid discovery input */

@@ -18,7 +18,7 @@ from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from .contracts import Source
 from .database import Conflict, Record, Store, Switch, Unavailable, Unconfigured
 from .inventory import health
-from .sources import Edit, create, edit, resolve, stop
+from .sources import Edit, create, edit, resolve, stop, sync
 
 
 class DiscoveryRoute(APIRoute):
@@ -143,6 +143,12 @@ async def add_source(store: Database, source: Source) -> Record:
 async def update_source(store: Database, source_id: UUID, patch: Edit) -> Record:
     """Edit or retire a source at the expected revision, preserving its last inventory."""
     return await edit(store, source_id, patch)
+
+
+@router.post("/sources/{source_id}/sync", status_code=202)
+async def queue(store: Database, source_id: UUID, command: DiscoveryCommand | None = None) -> SyncQueued:
+    """Queue one scan and return its earliest eligible time. Repeated requests coalesce."""
+    return SyncQueued(eligible=await sync(store, source_id))
 
 
 @router.post("/stop")
