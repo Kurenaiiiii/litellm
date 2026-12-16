@@ -11,7 +11,7 @@ from typing import Final
 import pytest
 
 from litellm.proxy.agent_discovery.contracts import Source
-from litellm.proxy.agent_discovery.supervisor import Dispatch, Outcome, supervise
+from litellm.proxy.agent_discovery.supervisor import Dispatch, Outcome, run, supervise
 from tests.integration._support.process import kill_stray_process
 
 pytestmark: Final = pytest.mark.asyncio
@@ -240,3 +240,38 @@ sys.stdin.readline()
 print(json.dumps(dict(agents=[agent])))
 """)
     assert await supervise(process, SOURCE) == Outcome("invalid")
+
+
+async def test_repeated_cancellation_at_launch_waits_for_reaping(monkeypatch: pytest.MonkeyPatch):
+    process: Final = await child("time.sleep(60)")
+    launched: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def delayed_handle(
+        *args: str, env: object, stdin: int, stdout: int, stderr: int, limit: int, close_fds: bool
+    ):
+        launched.set()
+        await release.wait()
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_handle)
+    task: Final = asyncio.create_task(run(SOURCE, {}))
+    try:
+        await asyncio.wait_for(launched.wait(), 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert process.returncode is not None
+    finally:
+        release.set()
+        if process.returncode is None:
+            await asyncio.to_thread(kill_stray_process, process.pid)
+        await process.wait()
+
+
+async def test_failed_exec_releases_unused_provider_reservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "missing-python"))
+    assert await run(SOURCE, {}) == Outcome("internal", receipt=True)

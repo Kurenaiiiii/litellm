@@ -3,8 +3,8 @@ import json
 import os
 import signal
 import sys
-from asyncio.subprocess import Process
-from collections.abc import Awaitable, Callable
+from asyncio.subprocess import DEVNULL, PIPE, Process
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -186,6 +186,14 @@ async def _cleanup(
         await _terminate(child)
 
 
+async def _reap_after_launch(launch: asyncio.Task[Process]) -> None:
+    try:
+        child: Final = await launch
+    except OSError:
+        return
+    await _terminate(child)
+
+
 async def complete_cleanup(cleanup: asyncio.Task[None], *, cancelling: bool = False) -> None:
     cancelled: Final = asyncio.Event()
     while not cleanup.done():
@@ -197,6 +205,32 @@ async def complete_cleanup(cleanup: asyncio.Task[None], *, cancelling: bool = Fa
     if cancelling or cancelled.is_set():
         raise asyncio.CancelledError from cleanup.exception()
     cleanup.result()
+
+
+async def run(source: Source, environment: Mapping[str, str], dispatch: Dispatch | None = None) -> Outcome:
+    launch: Final = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            str(Path(__file__).with_name("child.py")),
+            str(os.getpid()),
+            env=environment,
+            stdin=PIPE,
+            stdout=PIPE,
+            stderr=DEVNULL,
+            limit=2 * 1024 * 1024,
+            close_fds=True,
+        )
+    )
+    try:
+        child: Final = await asyncio.shield(launch)
+    except asyncio.CancelledError:
+        await complete_cleanup(asyncio.create_task(_reap_after_launch(launch)))
+        raise
+    except OSError:
+        # The child needs its source over stdin before it can contact a provider.
+        return Outcome("internal")
+    return await supervise(child, source, dispatch)
 
 
 async def supervise(child: Process, source: Source, dispatch: Dispatch | None = None) -> Outcome:
