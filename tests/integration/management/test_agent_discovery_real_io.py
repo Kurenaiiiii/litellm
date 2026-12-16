@@ -9,14 +9,16 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from litellm.proxy.agent_discovery.contracts import Source
-from litellm.proxy.agent_discovery.database import Conflict, Store, Unavailable
-from litellm.proxy.agent_discovery.sources import Edit, create, edit, stop, sync
+from litellm.proxy.agent_discovery.contracts import Agent, Source
+from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Unavailable
+from litellm.proxy.agent_discovery.scans import Claim, claim, finish, purge, renew
+from litellm.proxy.agent_discovery.sources import Edit, create, edit, resolve, stop, sync
 
 pytestmark: Final = pytest.mark.asyncio
 AWS: Final = Source(
     provider="aws_agentcore", name="prod", identity_ref="qa", account="123456789012", region="us-east-1"
 )
+ROWS: Final = tuple(Agent(external_id=f"{i:03}", name="Billing") for i in range(51))
 
 
 def isolated_store() -> Iterator[Store]:
@@ -110,6 +112,113 @@ async def test_transaction_uses_utc_for_lease_arithmetic(store: Store):
         assert (start + timedelta(seconds=30)).timestamp() - start.timestamp() == 30
 
 
+async def require_claim(store: Store) -> Claim:
+    work: Final = await claim(store)
+    assert work is not None
+    return work
+
+
+async def scan(store: Store, source: Record, agents: tuple[Agent, ...]) -> None:
+    await sync(store, source.source_id)
+    assert await finish(store, await require_claim(store), agents=agents)
+
+
+async def test_partial_migration_cannot_reserve_a_provider_call(source_schema: tuple[Store, psycopg.Connection]):
+    partial, _ = source_schema
+    await create(partial, AWS)
+    with pytest.raises(psycopg.errors.UndefinedTable):
+        await claim(partial)
+    async with partial.transaction(read=True) as tx:
+        assert tx.records[0].pending is None
+
+
+async def test_expiry_during_publication_rolls_back_inventory_and_revision(
+    source_schema: tuple[Store, psycopg.Connection],
+) -> None:
+    from litellm.proxy.agent_discovery.scans import Expired
+
+    isolated, db = source_schema
+    with db.transaction():
+        db.execute((MIGRATIONS / "20261215090100_resource_discovery_inventory/migration.sql").read_bytes())
+    source: Final = await create(isolated, AWS)
+    await scan(isolated, source, ROWS[:1])
+    await sync(isolated, source.source_id)
+    work: Final = await require_claim(isolated)
+    async with isolated.transaction() as tx:
+        await tx.db.execute(
+            """CREATE FUNCTION expire_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE "LiteLLM_ResourceDiscoverySource" SET expires=clock_timestamp()
+                WHERE source_id=NEW.source_id;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER expire_claim AFTER INSERT ON "LiteLLM_ResourceDiscoveryInventory"
+            FOR EACH ROW EXECUTE PROCEDURE expire_claim()"""
+        )
+    with pytest.raises(Expired):
+        await finish(isolated, work, agents=ROWS[1:2])
+    async with isolated.transaction(read=True) as tx:
+        assert tx.get(source.source_id) == work.record
+        rows: Final = await tx.db.execute('SELECT external_id, missing_since FROM "LiteLLM_ResourceDiscoveryInventory"')
+        assert await rows.fetchall() == [{"external_id": "000", "missing_since": None}]
+
+
+async def test_provider_wait_beyond_calendar_range_settles_at_last_timestamp(store: Store):
+    first: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    assert await finish(store, work, failure="throttled", wait=999_999_999_999, receipt=True)
+    async with store.transaction(read=True) as tx:
+        record: Final = tx.get(first.source_id)
+        assert record.pending is None
+        assert record.retry_after is not None
+        assert record.retry_after.isoformat() == "9999-12-31T23:59:59.999999+00:00"
+    assert await claim(store) is None
+
+
+async def test_claim_fencing_survives_stop_resume_and_late_throttling(store: Store):
+    first: Final = await create(store, AWS)
+    await create(store, AWS.model_copy(update={"name": "other", "region": "us-west-2"}))
+    replicas: Final = [replace(store, slots=asyncio.Semaphore(2)) for _ in range(20)]
+    winners: Final = [c for c in await asyncio.gather(*(claim(replica) for replica in replicas)) if c]
+    assert len(winners) == 1
+    work: Final = winners[0]
+    assert not await finish(store, replace(work, record=first), agents=())
+    assert await renew(store, work)
+    await sync(store, first.source_id)
+    await stop(store, True, "operator")
+    assert not await renew(store, work)
+    await stop(store, False, "operator")
+    assert await claim(store) is None
+    assert not await finish(store, work, failure="throttled", wait=90, receipt=True)
+    assert not await finish(store, work, agents=ROWS)
+    assert await claim(store) is None
+    async with store.transaction(read=True) as tx:
+        deadline: Final = tx.get(first.source_id).retry_after
+        assert deadline is not None and deadline > tx.now
+        assert all(not r.sync_requested and not r.pending for r in tx.records)
+
+
+async def test_lost_wait_blocks_alias_but_another_quota_proceeds(store: Store):
+    first: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    with pytest.raises(Conflict):
+        await resolve(store, first.source_id, work.scan_id, "operator")
+    await edit(store, first.source_id, Edit(revision=1, state="retired"))
+    replacement: Final = await create(store, AWS)
+    assert not await finish(store, work, failure="crash")
+    independent: Final = await create(store, AWS.model_copy(update={"name": "second", "account": "222222222222"}))
+    assert (await require_claim(store)).record.source_id == independent.source_id
+    with pytest.raises(Conflict):
+        await sync(store, replacement.source_id)
+    with pytest.raises(Conflict):
+        await resolve(store, first.source_id, uuid4(), "operator")
+    await resolve(store, first.source_id, work.scan_id, "operator")
+    assert not await finish(store, work, failure="throttled", wait=60, receipt=True)
+    assert await sync(store, replacement.source_id)
+    async with store.transaction(read=True) as tx:
+        assert tx.get(first.source_id).resolved_by == "operator"
+
+
 async def test_missing_switch_after_empty_stop_blocks_first_source(store: Store):
     assert (await stop(store, True, "operator")).stopped
     with psycopg.connect(store.dsn) as db:
@@ -199,7 +308,127 @@ async def test_revisions_fence_concurrent_edits_and_invalid_settings(store: Stor
         assert tx.get(source.source_id).name == ("second" if isinstance(results[0], Conflict) else "first")
         await tx.db.execute('DELETE FROM "LiteLLM_Config" WHERE param_name=%s', (store.key,))
     with pytest.raises(Unavailable):
+        await claim(store)
+    with pytest.raises(Unavailable):
         await create(store, AWS)
+
+
+async def test_complete_publication_and_retention_before_inventory_reads(store: Store):
+    source: Final = await create(store, AWS)
+    await scan(store, source, ROWS[:2])
+    await scan(store, source, ROWS[:1])
+    async with store.transaction() as tx:
+        rows: Final = await tx.db.execute(
+            """SELECT external_id, missing_since IS NOT NULL AS missing
+            FROM "LiteLLM_ResourceDiscoveryInventory" WHERE source_id=%s ORDER BY external_id""",
+            (source.source_id,),
+        )
+        assert await rows.fetchall() == [
+            {"external_id": "000", "missing": False},
+            {"external_id": "001", "missing": True},
+        ]
+        await tx.db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoveryInventory" SET missing_since=now()-interval '31 days'
+            WHERE source_id=%s AND missing_since IS NOT NULL""",
+            (source.source_id,),
+        )
+    await purge(store)
+    async with store.transaction(read=True) as tx:
+        left: Final = await tx.db.execute(
+            'SELECT external_id FROM "LiteLLM_ResourceDiscoveryInventory" WHERE source_id=%s', (source.source_id,)
+        )
+        assert await left.fetchall() == [{"external_id": "000"}]
+
+
+async def test_sync_flood_preserves_the_first_pending_request(store: Store):
+    source: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    times: Final = await asyncio.gather(*(sync(store, source.source_id) for _ in range(10)))
+    assert len(set(times)) == 1
+    assert await finish(store, work, agents=())
+    followup: Final = await require_claim(store)
+    assert followup.record.source_id == source.source_id
+    assert await finish(store, followup, agents=())
+    assert await claim(store) is None
+
+
+async def test_other_resource_claim_blocks_dispatch_until_expiry(store: Store):
+    first: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    async with store.transaction() as tx:
+        await tx.db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoverySource" SET resource_type='mcp_server'
+            WHERE source_id=%s""",
+            (first.source_id,),
+        )
+    second: Final = await create(store, AWS.model_copy(update={"name": "second", "account": "222222222222"}))
+    assert await claim(store) is None
+    async with store.transaction() as tx:
+        await tx.db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoverySource" SET expires=now() WHERE source_id=%s""",
+            (first.source_id,),
+        )
+    assert (await require_claim(store)).record.source_id == second.source_id
+    async with store.transaction(read=True) as tx:
+        row: Final = await (
+            await tx.db.execute(
+                'SELECT scan_id,pending FROM "LiteLLM_ResourceDiscoverySource" WHERE source_id=%s',
+                (first.source_id,),
+            )
+        ).fetchone()
+        assert row == {"scan_id": None, "pending": work.scan_id}
+
+
+@pytest.fixture
+def other() -> Iterator[Store]:
+    yield from isolated_store()
+
+
+async def test_isolation_between_installations_and_resource_types(store: Store, other: Store):
+    first: Final = await create(store, AWS)
+    second: Final = await create(other, AWS)
+    work: Final = await require_claim(store)
+    independent: Final = await require_claim(other)
+    assert work.record.source_id == first.source_id
+    assert independent.record.source_id == second.source_id
+    async with store.transaction() as tx:
+        await tx.db.execute(
+            """INSERT INTO "LiteLLM_ResourceDiscoveryInventory"
+        (source_id, resource_type,external_id,name,first_seen,last_seen)
+        VALUES (%s,'mcp_server','000','server',now(),now())""",
+            (first.source_id,),
+        )
+    assert await finish(store, work, agents=ROWS)
+    assert await finish(other, independent, agents=())
+    await scan(store, first, ())
+    async with store.transaction(read=True) as tx:
+        row: Final = await (
+            await tx.db.execute(
+                """SELECT name, missing_since FROM "LiteLLM_ResourceDiscoveryInventory" WHERE source_id=%s AND resource_type='mcp_server'""",
+                (first.source_id,),
+            )
+        ).fetchone()
+        assert row == {"name": "server", "missing_since": None}
+
+
+async def test_expired_shared_wait_preserves_eligibility_order(store: Store):
+    east: Final = await create(store, AWS)
+    await edit(store, east.source_id, Edit(revision=1, state="paused"))
+    west: Final = await create(store, AWS.model_copy(update={"name": "west", "region": "us-west-2"}))
+    other: Final = await create(store, AWS.model_copy(update={"name": "other", "account": "222222222222"}))
+    async with store.transaction() as tx:
+        await tx.db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoverySource"
+            SET due=now()-CASE WHEN source_id=%s THEN interval '100 seconds' ELSE interval '30 seconds' END,
+                retry_after=CASE WHEN source_id=%s THEN now()-interval '1 second' END
+            WHERE installation_id=%s""",
+            (west.source_id, east.source_id, store.installation),
+        )
+    work: Final = await claim(store)
+    assert work and work.record.source_id == other.source_id
+    assert await finish(store, work, agents=())
+    next_work: Final = await claim(store)
+    assert next_work and next_work.record.source_id == west.source_id
 
 
 @pytest.mark.parametrize(
@@ -223,3 +452,17 @@ async def test_invalid_switch_blocks_transactions(store: Store, stopped: bool, t
     with pytest.raises(Unavailable):
         async with store.transaction():
             pytest.fail("invalid switch permitted a write transaction")
+
+
+async def test_ownership_requires_current_transaction_record(store: Store):
+    source: Final = await create(store, AWS)
+    work: Final = await claim(store)
+    assert work
+    async with store.transaction(read=True) as tx:
+        record: Final = tx.get(source.source_id)
+        assert tx.owns(record, work.scan_id)
+    async with replace(store, installation=uuid4()).transaction(read=True) as other:
+        assert not other.owns(record, work.scan_id)
+    await edit(store, source.source_id, Edit(revision=1, state="paused"))
+    async with store.transaction(read=True) as paused:
+        assert not paused.owns(record, work.scan_id)
