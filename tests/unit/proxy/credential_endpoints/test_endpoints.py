@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from functools import reduce
 from types import SimpleNamespace
@@ -29,6 +29,7 @@ from litellm.models.credentials import (
 )
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.credential_hydration import resolved_credential
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
 from litellm.proxy.credential_endpoints.endpoints import (
     _decode_flow_handle,
@@ -615,6 +616,115 @@ def test_update_credential_still_rotates_a_secret_sent_in_full(
     assert response.status_code == 200, response.text
     assert _written_values(update_by_name) == {**served.credential_values, **rotated_values}
     assert CredentialAccessor.get_credential_values("existing") == {**served.credential_values, **rotated_values}
+
+
+def test_create_credential_serves_the_secret_while_storing_and_showing_the_reference(
+    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("CREDENTIAL_ENDPOINT_TEST_KEY", "sk-resolved")
+    monkeypatch.setenv("CREDENTIAL_ENDPOINT_TEST_BASE", "https://resolved.example")
+    references: Final = {
+        "api_key": "os.environ/CREDENTIAL_ENDPOINT_TEST_KEY",
+        "api_base": "os.environ/CREDENTIAL_ENDPOINT_TEST_BASE",
+    }
+    create = AsyncMock(return_value=None)
+    credential_store(create=create)
+
+    response = _post_credential({"credential_name": "new", "credential_values": references, "credential_info": {}})
+
+    assert response.status_code == 200, response.text
+    assert CredentialAccessor.get_credential_values("new") == {
+        "api_key": "sk-resolved",
+        "api_base": "https://resolved.example",
+    }
+    assert _written_values(create) == references
+    listed: Final = _list_credentials().json()["credentials"][0]["credential_values"]
+    assert listed == _call_as("GET", "/credentials/by_name/new").json()["credential_values"]
+    assert listed["api_base"] == references["api_base"]
+    assert listed["api_key"] == get_masked_values(references, unmasked_length=4, number_of_asterisks=4)["api_key"]
+
+
+def test_update_credential_keeps_following_a_reference_the_patch_does_not_touch(
+    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("CREDENTIAL_ENDPOINT_TEST_KEY", "sk-first")
+    reference: Final = "os.environ/CREDENTIAL_ENDPOINT_TEST_KEY"
+    stored: Final = CredentialItem(
+        credential_name="existing",
+        credential_values={"api_key": reference, "api_base": "https://old.example"},
+        credential_info={},
+    )
+    update_by_name = _serve_credential(credential_store, stored, in_memory=(resolved_credential(stored),))
+    read_back: Final = _call_as("GET", "/credentials/by_name/existing").json()["credential_values"]
+    monkeypatch.setenv("CREDENTIAL_ENDPOINT_TEST_KEY", "sk-rotated")
+
+    response = _patch_credential(
+        "existing",
+        {"credential_values": {**read_back, "api_base": "https://new.example"}, "credential_info": {}},
+    )
+
+    assert response.status_code == 200, response.text
+    assert _written_values(update_by_name) == {"api_key": reference, "api_base": "https://new.example"}
+    assert CredentialAccessor.get_credential_values("existing") == {
+        "api_key": "sk-rotated",
+        "api_base": "https://new.example",
+    }
+
+
+@pytest.mark.parametrize("auth, expected_status", [(_as_non_admin, 403), (_as_admin, 200)], ids=["non_admin", "admin"])
+@pytest.mark.parametrize("stored_api_base", ["https://plain.example", "os.environ/ANOTHER_NAME"])
+def test_only_a_proxy_admin_can_point_a_credential_at_a_proxy_secret(
+    credential_store: _InstallCredentialStore,
+    auth: Callable[[], UserAPIKeyAuth],
+    expected_status: int,
+    stored_api_base: str,
+):
+    stored: Final = CredentialItem(
+        credential_name="existing", credential_values={"api_base": stored_api_base}, credential_info={}
+    )
+    create = AsyncMock(return_value=None)
+    update_by_name = AsyncMock(return_value=None)
+    credential_store(
+        create=create,
+        find_by_name=AsyncMock(side_effect=lambda name: _encrypted_row(stored) if name == "existing" else None),
+        update_by_name=update_by_name,
+    )
+    body: Final = {"credential_values": {"api_base": "os.environ/LITELLM_MASTER_KEY"}, "credential_info": {}}
+
+    created = _post_credential({"credential_name": "new", **body}, auth=auth)
+    updated = _patch_credential("existing", body, auth=auth)
+
+    assert (created.status_code, updated.status_code) == (expected_status, expected_status)
+    assert create.await_count == update_by_name.await_count == (1 if expected_status == 200 else 0)
+
+
+@pytest.mark.parametrize("auth, expected_status", [(_as_non_admin, 403), (_as_admin, 200)], ids=["non_admin", "admin"])
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"credential_values": {"api_base": "https://elsewhere.example"}},
+        {"credential_values": {"api_key": "sk-literal"}},
+        {"credential_values_to_delete": ["api_key"]},
+    ],
+    ids=["redirect", "overwrite", "delete"],
+)
+def test_only_a_proxy_admin_can_edit_a_credential_that_holds_a_reference(
+    credential_store: _InstallCredentialStore,
+    auth: Callable[[], UserAPIKeyAuth],
+    expected_status: int,
+    edit: Mapping[str, object],
+):
+    stored: Final = CredentialItem(
+        credential_name="existing",
+        credential_values={"api_base": "https://plain.example", "api_key": "os.environ/CREDENTIAL_ENDPOINT_TEST_KEY"},
+        credential_info={},
+    )
+    update_by_name = _serve_credential(credential_store, stored)
+
+    response = _patch_credential("existing", {**edit, "credential_info": {}}, auth=auth)
+
+    assert response.status_code == expected_status, response.text
+    assert update_by_name.await_count == (1 if expected_status == 200 else 0)
 
 
 def test_update_credential_saves_a_mask_shaped_value_on_a_key_get_never_masks(
@@ -3539,7 +3649,9 @@ def test_update_github_app_validates_merged_values_before_storage(credential_sto
 
 
 @pytest.mark.parametrize("blank", ["", "   "])
-def test_create_github_app_never_stores_a_blank_app_field(credential_store: _InstallCredentialStore, blank: str) -> None:
+def test_create_github_app_never_stores_a_blank_app_field(
+    credential_store: _InstallCredentialStore, blank: str
+) -> None:
     credential_store(create=AsyncMock())
     response: Final = _create_credential(
         {

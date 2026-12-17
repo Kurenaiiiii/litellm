@@ -12,12 +12,16 @@ from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows untyped credential values at the decrypt boundary
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.clientside_credential_handler import clientside_credential_keys
+from litellm.models.credentials import ResolvedCredentialItem
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.credentials_repository import CredentialsRepository
+from litellm.secret_managers.main import get_secret
 from litellm.types.router import (
     GenericLiteLLMParams,
+    holds_secret_pointer,
     server_owned_wif_fields_present,
     server_owned_wif_fields_written,
 )
@@ -80,6 +84,55 @@ def decrypted_credential(db_credential: CredentialItem) -> CredentialItem:
         credential_name=db_credential.credential_name,
         credential_values=decrypted_values,  # pyright: ignore[reportArgumentType]  # declared dict[str, str], and pydantic copies this mapping into one on validation; LIT002 rules out building that dict here
         credential_info=db_credential.credential_info,
+    )
+
+
+def environment_reference(key: str, value: object) -> str | None:
+    """The ``os.environ/<NAME>`` text stored under ``key``, or None for a value that is used as written."""
+    if isinstance(value, str) and value.startswith("os.environ/") and not holds_secret_pointer(key):
+        return value
+    return None
+
+
+def _referenced_secret(credential_name: str, reference: str) -> str | bool | None:
+    try:
+        secret: Final = get_secret(reference)
+    except Exception as e:  # noqa: BLE001  # one unreadable reference must not stop the other credentials loading
+        verbose_proxy_logger.warning(
+            "Credential '%s': reading %s failed with %s", credential_name, reference, type(e).__name__
+        )
+        return None
+    if secret is None or secret == "":
+        verbose_proxy_logger.warning("Credential '%s': %s has no value", credential_name, reference)
+        return None
+    return secret
+
+
+def resolved_credential(credential: CredentialItem) -> CredentialItem:
+    """The credential as requests use it. A reference with no value stays as written, so the provider rejects it."""
+    references: Final = MappingProxyType(
+        {
+            key: reference
+            for key, value in credential.credential_values.items()
+            if (reference := environment_reference(key, value)) is not None
+        }
+    )
+    secrets: Final = MappingProxyType(
+        {
+            key: secret
+            for key, reference in references.items()
+            if (secret := _referenced_secret(credential.credential_name, reference)) is not None
+        }
+    )
+    if not secrets:
+        return credential
+    return ResolvedCredentialItem(
+        credential_name=credential.credential_name,
+        display_name=credential.display_name,
+        credential_values={**credential.credential_values, **secrets},
+        credential_info=credential.credential_info,  # pyright: ignore[reportUnknownMemberType]  # untyped credential field
+        source=credential.source,
+        references=references,
     )
 
 

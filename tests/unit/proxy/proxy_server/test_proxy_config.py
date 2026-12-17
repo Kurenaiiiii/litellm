@@ -17,6 +17,7 @@ import os
 import re
 import ssl
 import sys
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -4827,6 +4828,80 @@ async def test_ProxyConfig_add_deployment_loads_db_credentials_even_when_models_
 
     models_fetch.assert_not_awaited()
     assert CredentialAccessor.get_credential_values("openai-cred") == {"api_key": "sk-from-db"}
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig_get_credentials_follows_a_reference_to_its_current_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    pc = ProxyConfig()
+    fake_prisma = _fake_prisma_with_encrypted_credential("openai-cred", "os.environ/CREDENTIAL_RELOAD_TEST_KEY")
+    _stub_add_deployment_collaborators(monkeypatch, pc, fake_prisma)
+
+    async def key_after_reload(secret: str) -> object:
+        monkeypatch.setenv("CREDENTIAL_RELOAD_TEST_KEY", secret)
+        await pc.get_credentials(prisma_client=fake_prisma)
+        return CredentialAccessor.get_credential_values("openai-cred")["api_key"]
+
+    assert await key_after_reload("sk-first") == "sk-first"
+    assert await key_after_reload("sk-rotated") == "sk-rotated"
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig_get_credentials_loads_the_others_when_one_reference_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    pc = ProxyConfig()
+    unreadable = "os.environ/oidc/no-such-provider/audience"
+    fake_prisma = MagicMock()
+    fake_prisma.db.litellm_credentialstable.find_many = AsyncMock(
+        return_value=[
+            _encrypted_credential_row("unreadable-cred", unreadable),
+            _encrypted_credential_row("plain-cred", "sk-plain"),
+        ]
+    )
+    _stub_add_deployment_collaborators(monkeypatch, pc, fake_prisma)
+
+    await pc.get_credentials(prisma_client=fake_prisma)
+
+    assert CredentialAccessor.get_credential_values("unreadable-cred") == {"api_key": unreadable}
+    assert CredentialAccessor.get_credential_values("plain-cred") == {"api_key": "sk-plain"}
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig_get_credentials_keeps_serving_while_the_secret_manager_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_secret_manager import CustomSecretManager
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+    from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+    other_request_served = threading.Event()
+
+    class _AnswersOnceAnotherRequestIsServed(CustomSecretManager):
+        async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+            raise NotImplementedError
+
+        def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+            return "sk-from-manager" if other_request_served.wait(timeout=5) else None
+
+    async def serve_another_request() -> None:
+        other_request_served.set()
+
+    pc = ProxyConfig()
+    fake_prisma = _fake_prisma_with_encrypted_credential("openai-cred", "os.environ/CREDENTIAL_MANAGER_TEST_KEY")
+    _stub_add_deployment_collaborators(monkeypatch, pc, fake_prisma)
+    monkeypatch.setattr(litellm, "secret_manager_client", _AnswersOnceAnotherRequestIsServed())
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+
+    await asyncio.gather(pc.get_credentials(prisma_client=fake_prisma), serve_another_request())
+
+    assert CredentialAccessor.get_credential_values("openai-cred") == {"api_key": "sk-from-manager"}
 
 
 @pytest.mark.asyncio

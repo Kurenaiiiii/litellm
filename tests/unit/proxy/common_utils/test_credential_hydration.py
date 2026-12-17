@@ -8,6 +8,7 @@ from litellm.proxy.common_utils.credential_hydration import (
     effective_server_owned_wif_fields,
     hydrate_named_credential_authoritative,
     named_credential_wif_fields,
+    resolved_credential,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.types.utils import CredentialItem
@@ -75,3 +76,59 @@ async def test_a_stored_credential_whose_encrypted_api_key_is_an_oidc_reference_
         fields = await named_credential_wif_fields("admin-oidc", prisma)
 
     assert fields == ("api_key",)
+
+
+def _bedrock_credential(**credential_values: str) -> CredentialItem:
+    return CredentialItem(
+        credential_name="bedrock-prod",
+        display_name="Bedrock prod",
+        credential_values=credential_values,
+        credential_info={"custom_llm_provider": "bedrock"},
+    )
+
+
+def test_a_reference_is_served_as_its_secret_and_still_reads_back_as_written(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HYDRATION_TEST_ACCESS_KEY", "AKIA-from-env")
+    stored: Final = _bedrock_credential(
+        aws_access_key_id="os.environ/HYDRATION_TEST_ACCESS_KEY", aws_region_name="us-west-2"
+    )
+
+    served: Final = resolved_credential(stored)
+
+    assert served.credential_values == {"aws_access_key_id": "AKIA-from-env", "aws_region_name": "us-west-2"}
+    assert served.written_values == stored.credential_values
+    assert (served.credential_name, served.display_name, served.credential_info, served.source) == (
+        stored.credential_name,
+        stored.display_name,
+        stored.credential_info,
+        stored.source,
+    )
+
+
+def test_a_secret_pointer_field_is_left_for_the_identity_source_to_read(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HYDRATION_TEST_CLIENT_SECRET", "keycloak-secret")
+    pointer: Final = {"anthropic_keycloak_client_secret_ref": "os.environ/HYDRATION_TEST_CLIENT_SECRET"}
+
+    assert resolved_credential(_bedrock_credential(**pointer)).credential_values == pointer
+
+
+@pytest.mark.parametrize(
+    "reference",
+    ["os.environ/HYDRATION_TEST_UNSET", "os.environ/HYDRATION_TEST_EMPTY", "os.environ/oidc/no-such-provider/audience"],
+    ids=["unset", "empty", "unreadable"],
+)
+def test_a_reference_without_a_value_stays_as_written_beside_the_ones_that_resolve(
+    reference: str, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("HYDRATION_TEST_UNSET", raising=False)
+    monkeypatch.setenv("HYDRATION_TEST_EMPTY", "")
+    monkeypatch.setenv("HYDRATION_TEST_ACCESS_KEY", "AKIA-from-env")
+    written: Final = {
+        "aws_secret_access_key": reference,
+        "aws_access_key_id": "os.environ/HYDRATION_TEST_ACCESS_KEY",
+    }
+
+    served: Final = resolved_credential(_bedrock_credential(**written))
+
+    assert served.credential_values == {"aws_secret_access_key": reference, "aws_access_key_id": "AKIA-from-env"}
+    assert served.written_values == written

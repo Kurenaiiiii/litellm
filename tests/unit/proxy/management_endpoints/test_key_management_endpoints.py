@@ -10570,6 +10570,7 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-old-master-key")
     monkeypatch.setenv("ROTATION_TEST_SALTED", "restored-by-monkeypatch")
     monkeypatch.delenv("ROTATION_TEST_SALTED")
+    monkeypatch.setenv("ROTATION_TEST_API_BASE", "https://resolved.example")
     mcp_servers: Final = _rotation_table(
         SimpleNamespace(
             server_id="mcp-1",
@@ -10599,7 +10600,10 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     )
     credential_row: Final = CredentialItem(
         credential_name="salted-credential",
-        credential_values={"api_key": encrypt_value_helper("sk-credential")},
+        credential_values={
+            "api_key": encrypt_value_helper("sk-credential"),
+            "api_base": encrypt_value_helper("os.environ/ROTATION_TEST_API_BASE"),
+        },
         credential_info={},
     )
     tx: Final = MagicMock()
@@ -10642,6 +10646,7 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     stored: Final = {
         "model": model_params["api_key"],
         "credential": credential_update["credential_values"].data["api_key"],
+        "credential reference": credential_update["credential_values"].data["api_base"],
         "config env var": env_vars["ROTATION_TEST_SALTED"],
         "mcp server": json.loads(_rotated_value(mcp_servers, "credentials"))["auth_value"],
         "mcp user credential": _rotated_value(mcp_user_credentials, "credential_b64"),
@@ -10651,6 +10656,7 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     assert {store: decrypt_if_encrypted_with(value, "sk-salt-key") for store, value in stored.items()} == {
         "model": "sk-model",
         "credential": "sk-credential",
+        "credential reference": "os.environ/ROTATION_TEST_API_BASE",
         "config env var": "stored-env-value",
         "mcp server": "sk-mcp-server",
         "mcp user credential": "sk-byok",

@@ -2,6 +2,7 @@
 CRUD endpoints for storing reusable credentials.
 """
 
+import asyncio
 import time
 import unicodedata
 from collections.abc import Mapping
@@ -52,8 +53,10 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.credential_hydration import (
     decrypted_credential,
+    environment_reference,
     hydrate_named_credential_authoritative,
     named_credential_wif_fields,
+    resolved_credential,
     stored_credential_provider,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -151,6 +154,26 @@ def _reject_non_admin_wif_fields(
     )
 
 
+def _reject_non_admin_environment_references(values: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth) -> None:
+    """A reference makes the proxy read one of its own secrets. Only proxy admins may write one, or edit a credential
+    that already holds one, since an edited ``api_base`` decides where that secret is sent.
+    """
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    referenced: Final = next(
+        (key for key, value in values.items() if environment_reference(key, value) is not None),
+        None,
+    )
+    if referenced is None:
+        return
+    raise ProxyException(
+        message=f"Only proxy admins can write a credential with an os.environ/ reference ({referenced!r}).",
+        type=ProxyErrorTypes.auth_error.value,
+        code=status.HTTP_403_FORBIDDEN,
+        param=referenced,
+    )
+
+
 def _incoming_wif_fields(incoming_values: Mapping[str, object], credential: UpdateCredentialItem) -> tuple[str, ...]:
     """WIF fields the request touches: the ones its values set (to any value, ``None`` included,
     since the key alone is what the federation resolver reacts to), whether the caller sent them
@@ -191,7 +214,7 @@ def _without_null_values(credential_values: Mapping[str, object]) -> dict[str, o
     return {key: value for key, value in credential_values.items() if value is not None}
 
 
-def _sync_in_memory_credential(credential: CredentialItem, credential_name: str) -> None:
+async def _sync_in_memory_credential(credential: CredentialItem, credential_name: str) -> None:
     """Mirror a DB credential update into the in-memory ``credential_list`` used by request-time
     resolution; a no-op if the credential isn't loaded in memory (e.g. proxy restarted since boot).
     """
@@ -204,7 +227,7 @@ def _sync_in_memory_credential(credential: CredentialItem, credential_name: str)
     if existing_in_memory is None:
         return
 
-    in_memory_values: Final = dict(existing_in_memory.credential_values or {})
+    in_memory_values: Final = dict(existing_in_memory.written_values)
     if credential.credential_values:
         in_memory_values.update(_without_null_values(credential.credential_values))
     for key in credential.credential_values_to_delete or ():
@@ -218,7 +241,7 @@ def _sync_in_memory_credential(credential: CredentialItem, credential_name: str)
         credential_values=in_memory_values,
         credential_info=in_memory_info,
     )
-    CredentialAccessor.upsert_credentials([updated_in_memory])
+    CredentialAccessor.upsert_credentials([await asyncio.to_thread(resolved_credential, updated_in_memory)])
 
 
 class CredentialHelperUtils:
@@ -377,6 +400,7 @@ async def create_credential(
             credential_info,
         )
         _reject_non_admin_wif_fields(server_owned_wif_fields_written(copilot_values), user_api_key_dict)
+        _reject_non_admin_environment_references(copilot_values, user_api_key_dict)
         normalized_values: Final = _without_keys(copilot_values, blank_app_fields(copilot_values))
         _validate_github_app_values(normalized_values)
         _reject_non_admin_wif_fields(
@@ -409,7 +433,7 @@ async def create_credential(
                 raise HTTPException(status_code=409, detail=_credential_exists_detail(credential.credential_name))
 
             ## ADD TO LITELLM ##
-            CredentialAccessor.upsert_credentials([processed_credential])
+            CredentialAccessor.upsert_credentials([await asyncio.to_thread(resolved_credential, processed_credential)])
 
         return {"success": True, "message": "Credential created successfully"}
     except Exception as e:
@@ -435,7 +459,7 @@ async def get_credentials(
             _credential_view(
                 credential,
                 get_masked_values(
-                    credential.credential_values,
+                    credential.written_values,
                     unmasked_length=_MASK_UNMASKED_LENGTH,
                     number_of_asterisks=_MASK_ASTERISKS,
                 ),
@@ -468,7 +492,7 @@ async def get_credential_by_name(
                 return _credential_view(
                     credential,
                     get_masked_values(
-                        credential.credential_values,
+                        credential.written_values,
                         unmasked_length=_MASK_UNMASKED_LENGTH,
                         number_of_asterisks=_MASK_ASTERISKS,
                     ),
@@ -1039,6 +1063,7 @@ async def update_credential(
             else credential.credential_values or {}
         )
         _reject_non_admin_wif_fields(_incoming_wif_fields(requested_values, credential), user_api_key_dict)
+        _reject_non_admin_environment_references(requested_values, user_api_key_dict)
         if prisma_client is None:
             raise HTTPException(
                 status_code=500,
@@ -1054,6 +1079,7 @@ async def update_credential(
             decrypted_values: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
                 decrypted_stored_credential.credential_values
             )
+            _reject_non_admin_environment_references(decrypted_values, user_api_key_dict)
             unmasked_values: Final = _without_masked_read_backs(requested_values, _stored_objects(decrypted_values))
             cleared_app_fields: Final = blank_app_fields(unmasked_values)
             incoming_values: Final = _without_keys(unmasked_values, cleared_app_fields)
@@ -1098,7 +1124,7 @@ async def update_credential(
                 },
             )
             # Sync in-memory credential_list (skip if not in memory - e.g., proxy restarted)
-            _sync_in_memory_credential(normalized_patch, credential_name)
+            await _sync_in_memory_credential(normalized_patch, credential_name)
 
         from litellm.llms.github_copilot.github_host import normalized_github_host
 

@@ -598,7 +598,11 @@ from litellm.proxy.common_utils.codex_catalog_source import codex_catalog_source
 from litellm.proxy.common_utils.codex_model_catalog import CodexCatalogRow, codex_catalog_rows, codex_model_list_body
 from litellm.proxy.common_utils.config_includes import resolve_include_file_path, resolve_includes
 from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
-from litellm.proxy.common_utils.credential_hydration import decrypted_or_stored
+from litellm.proxy.common_utils.credential_hydration import (
+    decrypted_or_stored,
+    environment_reference,
+    resolved_credential,
+)
 from litellm.proxy.common_utils.custom_openapi_spec import JsonObject
 from litellm.proxy.common_utils.debug_utils import init_verbose_loggers
 from litellm.proxy.common_utils.debug_utils import router as debugging_endpoints_router
@@ -7960,13 +7964,8 @@ class ProxyConfig:
             return value
 
         decrypted_value: Final = decrypt_value_helper(value=value, key=key, return_original_value=True)
-        if (
-            isinstance(decrypted_value, str)
-            and decrypted_value.startswith("os.environ/")
-            and not holds_secret_pointer(key)
-        ):
-            return get_secret(decrypted_value)
-        return decrypted_value
+        reference: Final = environment_reference(key, decrypted_value)
+        return decrypted_value if reference is None else get_secret(reference)
 
     def _add_deployment(self, db_models: list) -> int:
         """
@@ -9941,8 +9940,9 @@ class ProxyConfig:
 
     async def get_credentials(self, prisma_client: PrismaClient):
         try:
-            credentials = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
-            credentials = [self.decrypt_credentials(cred) for cred in credentials]
+            stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
+            decrypted: Final = tuple(self.decrypt_credentials(cred) for cred in stored)
+            credentials: Final = await asyncio.to_thread(lambda: list(map(resolved_credential, decrypted)))
             await self.delete_credentials(credentials)  # delete credentials that are not in the all-up list
             CredentialAccessor.upsert_credentials(credentials)  # upsert credentials that are in the all-up list
         except Exception as e:
