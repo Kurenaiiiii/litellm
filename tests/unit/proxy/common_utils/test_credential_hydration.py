@@ -1,6 +1,7 @@
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from itertools import chain, repeat
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -191,16 +192,19 @@ def test_a_read_that_hangs_holds_up_one_load_and_is_not_started_again(monkeypatc
 
     monkeypatch.setattr(credential_hydration, "get_secret", read)
     monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 0.2)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_LOAD_SECONDS", 60)
     monkeypatch.setattr(litellm, "credential_list", [])
     _secret_manager_holding(monkeypatch)
     hung: Final = _bedrock_credential(aws_access_key_id="os.environ/HUNG", aws_region_name="os.environ/QUICK")
     quick: Final = "secret of os.environ/QUICK"
 
     try:
-        (first,) = resolved_credentials((hung,))
+        with ThreadPoolExecutor(max_workers=1) as caller:
+            (first,) = caller.submit(resolved_credentials, (hung,)).result(timeout=10)
         assert first.credential_values == {"aws_access_key_id": "os.environ/HUNG", "aws_region_name": quick}
 
         monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 60)
+        monkeypatch.setattr(litellm, "credential_list", [first])
         with ThreadPoolExecutor(max_workers=1) as caller:
             (second,) = caller.submit(resolved_credentials, (hung,)).result(timeout=10)
         assert second.credential_values == first.credential_values
@@ -246,25 +250,19 @@ def test_a_reference_that_has_a_secret_keeps_it_without_waiting_until_a_newer_re
     assert _until(lambda: resolved_credentials((stored,))[0].credential_values == {"aws_access_key_id": "AKIA-rotated"})
 
 
-def test_a_reference_that_never_gave_a_secret_is_waited_for_on_the_next_load(monkeypatch: pytest.MonkeyPatch):
-    answers: Final = iter([None, "AKIA-late"])
-
-    def read(reference: str) -> str | None:
-        answer = next(answers)
-        if answer is not None:
-            threading.Event().wait(0.3)
-        return answer
-
-    monkeypatch.setattr(credential_hydration, "get_secret", read)
+def test_a_reference_that_never_gave_a_secret_is_served_once_a_later_read_of_it_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    answers: Final = chain([None], repeat("AKIA-late"))
+    monkeypatch.setattr(credential_hydration, "get_secret", lambda reference: next(answers))
     monkeypatch.setattr(litellm, "credential_list", [])
     _secret_manager_holding(monkeypatch)
     stored: Final = _bedrock_credential(aws_access_key_id="os.environ/HYDRATION_TEST_NEVER_READ")
-    monkeypatch.setattr(litellm, "credential_list", list(resolved_credentials((stored,))))
-    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 60)
+    (unserved,) = resolved_credentials((stored,))
+    assert unserved.credential_values == {"aws_access_key_id": "os.environ/HYDRATION_TEST_NEVER_READ"}
+    monkeypatch.setattr(litellm, "credential_list", [unserved])
 
-    (served,) = resolved_credentials((stored,))
-
-    assert served.credential_values == {"aws_access_key_id": "AKIA-late"}
+    assert _until(lambda: resolved_credentials((stored,))[0].credential_values == {"aws_access_key_id": "AKIA-late"})
 
 
 @pytest.mark.parametrize(
@@ -357,6 +355,74 @@ def test_a_new_credential_never_takes_an_earlier_read_that_failed_or_that_nothin
     )
 
     assert created.credential_values == {"api_key": "AKIA-current"}
+
+
+def test_a_reference_that_gave_no_secret_never_holds_up_a_later_load(monkeypatch: pytest.MonkeyPatch):
+    answer: Final = threading.Event()
+    reads: Final[list[str]] = []
+    reference: Final = "os.environ/HYDRATION_TEST_NO_SECRET"
+
+    def read(name: str) -> None:
+        reads.append(name)
+        if len(reads) > 1:
+            _ = answer.wait(timeout=10)
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 10)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    absent: Final = CredentialItem(
+        credential_name="absent", credential_values={"api_key": reference}, credential_info={}
+    )
+    (first,) = resolved_credentials((absent,))
+    assert first.credential_values == {"api_key": reference}
+    monkeypatch.setattr(litellm, "credential_list", [first])
+
+    caller: Final = ThreadPoolExecutor(max_workers=1)
+    try:
+        (second,) = caller.submit(resolved_credentials, (absent,)).result(timeout=2)
+    finally:
+        answer.set()
+        caller.shutdown(wait=True)
+
+    assert second.credential_values == {"api_key": reference}
+    assert _until(lambda: len(reads) == 2)
+
+
+@pytest.mark.parametrize("loaded_values", [None, {"api_key": "sk-written-before"}], ids=["created", "edited"])
+def test_a_credential_new_to_a_reference_waits_for_a_read_of_it_that_another_load_started(
+    monkeypatch: pytest.MonkeyPatch, loaded_values: dict[str, str] | None
+):
+    answer: Final = threading.Event()
+    reference: Final = "os.environ/HYDRATION_TEST_SHARED_IN_FLIGHT"
+
+    def read(name: str) -> str:
+        answer.wait(timeout=10)
+        return "AKIA-shared"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 0.2)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    edited: Final = CredentialItem(
+        credential_name="edited", credential_values={"api_key": reference}, credential_info={}
+    )
+    _ = resolved_credentials((edited,))
+    assert reference in credential_hydration._PENDING_READS
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 10)
+    if loaded_values is not None:
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [CredentialItem(credential_name="created", credential_values=loaded_values, credential_info={})],
+        )
+    threading.Timer(0.3, answer.set).start()
+
+    (created,) = resolved_credentials(
+        (CredentialItem(credential_name="created", credential_values={"api_key": reference}, credential_info={}),)
+    )
+
+    assert created.credential_values == {"api_key": "AKIA-shared"}
 
 
 def test_references_are_read_side_by_side(monkeypatch: pytest.MonkeyPatch):

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -17,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -34,6 +36,7 @@ from integration._support.client import (
 from integration._support.openai_wire import chat_reply, openai_error
 from integration._support.process import OwnedProxy, graceful_stop_seconds, owned_proxy_process
 from integration._support.sigv4 import signature
+from integration._support.timing import assert_cut_short, assert_enforced_within, timed
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
@@ -49,9 +52,14 @@ _REGION: Final = "CREDENTIAL_REF_AWS_REGION"
 _BEARER: Final = "CREDENTIAL_REF_PROVIDER_KEY"
 _ABSENT: Final = "CREDENTIAL_REF_ABSENT_KEY"
 _UNHOSTED: Final = "CREDENTIAL_REF_UNHOSTED_KEY"
+_SHARED: Final = "CREDENTIAL_REF_SHARED_KEY"
 _SLOW_NAMES: Final = tuple(f"CREDENTIAL_REF_SLOW_{index}" for index in range(9))
 _SLOW_READ_SECONDS: Final = 0.8
-_HOSTED: Final = (_ACCESS_KEY, _SECRET_KEY, _REGION, _BEARER, _ABSENT, *_SLOW_NAMES)
+_CAPPED_NAMES: Final = tuple(f"CREDENTIAL_REF_CAPPED_{index}" for index in range(20))
+_CAPPED_READ_SECONDS: Final = 3.0
+_LOAD_CAP_SECONDS: Final = 30
+_HOSTED: Final = (_ACCESS_KEY, _SECRET_KEY, _REGION, _BEARER, _ABSENT, _SHARED, *_SLOW_NAMES, *_CAPPED_NAMES)
+_ACTIONS_REQUEST_TOKEN: Final = "integration-actions-request"
 _BEDROCK_MODEL: Final = "us.anthropic.claude-sonnet-5-5"
 _AMBIENT_KEY: Final = "ambient-openai-key"
 
@@ -66,8 +74,12 @@ class _Vault:
     failing: threading.Event = field(default_factory=threading.Event)
     silent: threading.Event = field(default_factory=threading.Event)
     slow: threading.Event = field(default_factory=threading.Event)
+    slower: threading.Event = field(default_factory=threading.Event)
+    erroring: threading.Event = field(default_factory=threading.Event)
     answering_again: threading.Event = field(default_factory=threading.Event)
     unanswered: list[str] = field(default_factory=list)
+    arrivals: list[tuple[str, float]] = field(default_factory=list)
+    answered: list[tuple[str, float]] = field(default_factory=list)
 
     def respond(self, request: Request) -> Reply:
         if (request.method, request.target) == ("POST", "/v1/auth/approle/login"):
@@ -78,23 +90,33 @@ class _Vault:
         if request.headers.get("x-vault-token") != _VAULT_TOKEN:
             return Reply(status=403, body=b'{"errors": ["permission denied"]}')
         name: Final = request.target.removeprefix(_SECRET_PATH)
+        arrived: Final = time.monotonic()
+        self.arrivals.append((name, arrived))
         if self.silent.is_set():
             self.unanswered.append(name)
             self.answering_again.wait(timeout=60)
         if self.slow.is_set():
             self.answering_again.wait(timeout=_SLOW_READ_SECONDS)
+        if self.slower.is_set():
+            self.answering_again.wait(timeout=_CAPPED_READ_SECONDS)
         if self.failing.is_set():
             self.unanswered.append(name)
             return Reply(status=503, body=b'{"errors": ["Vault is sealed"]}')
+        if self.erroring.is_set():
+            self.unanswered.append(name)
+            return Reply(status=500, body=b'{"errors": ["internal error"]}')
         value: Final = self.secrets.get(name)
         if value is None:
             return Reply(status=404, body=b'{"errors": []}')
+        self.answered.append((name, arrived))
         return Reply(body=json.dumps({"data": {"data": {"key": value}, "metadata": {"version": 1}}}).encode())
 
     @contextmanager
     def outage(self, kind: threading.Event) -> Iterator[None]:
         self.answering_again.clear()
         self.unanswered.clear()
+        self.arrivals.clear()
+        self.answered.clear()
         kind.set()
         try:
             yield
@@ -112,8 +134,27 @@ class _Vault:
 
 
 @dataclass(frozen=True, slots=True)
+class _IdentityProvider:
+    """The GitHub Actions ID token endpoint an ``oidc/github/<audience>`` value reads."""
+
+    tokens: dict[str, str] = field(default_factory=dict)
+    asked: list[str] = field(default_factory=list)
+
+    def token(self, audience: str) -> str:
+        return self.tokens.setdefault(audience, f"oidc-token-{uuid.uuid4().hex}")
+
+    def respond(self, request: Request) -> Reply:
+        if request.headers.get("authorization") != f"Bearer {_ACTIONS_REQUEST_TOKEN}":
+            return Reply(status=401, body=b'{"message": "Bad credentials"}')
+        audience: Final = parse_qs(urlsplit(request.target).query).get("audience", [""])[0]
+        self.asked.append(audience)
+        return Reply(body=json.dumps({"count": 1, "value": self.token(audience)}).encode())
+
+
+@dataclass(frozen=True, slots=True)
 class _Provider:
     vault: _Vault
+    identity: _IdentityProvider
     unhosted_key: str
     sent: dict[str, str] = field(default_factory=dict)
 
@@ -124,7 +165,7 @@ class _Provider:
             return self._bedrock(request, marker, authorization)
         bearer: Final = authorization.removeprefix("Bearer ")
         self.sent[marker] = bearer
-        if bearer not in (self.vault.secrets[_BEARER], self.unhosted_key):
+        if bearer not in (self.vault.secrets[_BEARER], self.unhosted_key, *self.identity.tokens.values()):
             return openai_error(401)
         return chat_reply(f"chatcmpl-{uuid.uuid4().hex}", "gpt-4o-mini", "served", stream=False)
 
@@ -163,6 +204,7 @@ def _marker_in(body: bytes) -> str:
 class _Rig:
     owned: OwnedProxy
     vault: _Vault
+    identity: _IdentityProvider
     provider: _Provider
     provider_url: str
 
@@ -193,13 +235,24 @@ class _Rig:
 
 
 @contextmanager
-def _running_rig(directory: Path, reload_seconds: int, workers: int) -> Iterator[_Rig]:
+def _running_rig(
+    directory: Path, reload_seconds: int, workers: int, *, secret_manager: bool = True, client_timeout: float = 15
+) -> Iterator[_Rig]:
     assert os.environ.get("LITELLM_LICENSE"), "LITELLM_LICENSE must be set: HashiCorp Vault is an enterprise feature"
     vault: Final = _Vault()
     vault.rotate_aws_keys()
     vault.rotate_bearer()
     vault.secrets.update({_REGION: "eu-central-1", _UNHOSTED: "never-read-from-vault"})
-    provider: Final = _Provider(vault, unhosted_key=f"environment-key-{uuid.uuid4().hex}")
+    identity: Final = _IdentityProvider()
+    provider: Final = _Provider(vault, identity, unhosted_key=f"environment-key-{uuid.uuid4().hex}")
+    secret_manager_settings: Final = (
+        {
+            "key_management_system": "hashicorp_vault",
+            "key_management_settings": {"access_mode": "read_only", "hosted_keys": list(_HOSTED)},
+        }
+        if secret_manager
+        else {}
+    )
     configuration: Final = directory / "credential_references.yaml"
     configuration.write_text(
         yaml.safe_dump(
@@ -208,8 +261,7 @@ def _running_rig(directory: Path, reload_seconds: int, workers: int) -> Iterator
                 "general_settings": {
                     "master_key": "os.environ/LITELLM_MASTER_KEY",
                     "store_model_in_db": True,
-                    "key_management_system": "hashicorp_vault",
-                    "key_management_settings": {"access_mode": "read_only", "hosted_keys": list(_HOSTED)},
+                    **secret_manager_settings,
                 },
                 "router_settings": {"disable_cooldowns": True, "num_retries": 0},
             }
@@ -218,6 +270,7 @@ def _running_rig(directory: Path, reload_seconds: int, workers: int) -> Iterator
     with (
         gateway_from_environment() as gateway,
         wire_server(vault.respond) as vault_wire,
+        wire_server(identity.respond) as identity_wire,
         wire_server(provider.respond) as provider_wire,
         owned_proxy_process(
             gateway,
@@ -227,6 +280,8 @@ def _running_rig(directory: Path, reload_seconds: int, workers: int) -> Iterator
                 "HCP_VAULT_APPROLE_ROLE_ID": _ROLE_ID,
                 "HCP_VAULT_APPROLE_SECRET_ID": _ROLE_SECRET,
                 "HCP_VAULT_REFRESH_INTERVAL": "1",
+                "ACTIONS_ID_TOKEN_REQUEST_URL": f"{identity_wire.url}/token",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN": _ACTIONS_REQUEST_TOKEN,
                 "PROXY_CONFIG_RELOAD_INTERVAL_SECONDS": str(reload_seconds),
                 "OPENAI_API_KEY": _AMBIENT_KEY,
                 _UNHOSTED: provider.unhosted_key,
@@ -234,9 +289,10 @@ def _running_rig(directory: Path, reload_seconds: int, workers: int) -> Iterator
             },
             config=configuration,
             workers=workers,
+            client_timeout=client_timeout,
         ) as owned,
     ):
-        yield _Rig(owned, vault, provider, provider_wire.url)
+        yield _Rig(owned, vault, identity, provider, provider_wire.url)
 
 
 @pytest.fixture(scope="module")
@@ -248,6 +304,14 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
 def _delete_credential(proxy: Gateway, name: str) -> None:
     response: Final = proxy.request("DELETE", f"/credentials/{name}")
     assert response.status_code in (200, 404), response.text
+
+
+def _rewrite(rig: _Rig, name: str, values: Mapping[str, JsonValue]) -> None:
+    """An edit that keeps the stored values: the worker reloads the credential while it is serving."""
+    response: Final = rig.proxy.request(
+        "PATCH", f"/credentials/{name}", {"credential_values": dict(values), "credential_info": {}}
+    )
+    assert response.status_code == 200, response.text
 
 
 def _body(name: str, values: Mapping[str, JsonValue], provider: str) -> dict[str, JsonValue]:
@@ -523,3 +587,178 @@ def test_a_worker_that_starts_against_a_slow_vault_serves_every_stored_reference
                 rig.owned.kill_worker(pid)
             sent: Final = {model: rig.sent_credential(model) for model in models}
         assert sent == dict.fromkeys(models, (200, rig.vault.secrets[_BEARER]))
+
+
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 300)
+def test_a_load_stops_waiting_for_a_slow_vault_at_the_load_cap(tmp_path: Path) -> None:
+    with (
+        _running_rig(tmp_path, reload_seconds=3600, workers=1, client_timeout=120) as rig,
+        rig.proxy.scenario() as scenario,
+    ):
+        credentials: Final = tuple(
+            _credential(rig, scenario, {"api_key": _reference(name)}, "openai") for name in _CAPPED_NAMES
+        )
+        models: Final = tuple(_openai_model(rig, scenario, credential) for credential in credentials)
+        rig.vault.secrets.update(dict.fromkeys(_CAPPED_NAMES, rig.vault.secrets[_BEARER]))
+
+        with rig.vault.outage(rig.vault.slower):
+            started: Final = time.monotonic()
+            _ = _openai_model(rig, scenario, credentials[0])
+            waited: Final = time.monotonic() - started
+        assert_enforced_within(waited, configured=_LOAD_CAP_SECONDS, slack=10)
+
+        eventually(
+            lambda: sum(name in _CAPPED_NAMES for name, _ in tuple(rig.vault.answered)),
+            lambda answered: answered >= len(_CAPPED_NAMES),
+            seconds=30,
+        )
+        _ = _openai_model(rig, scenario, credentials[0])
+        sent: Final = {model: rig.sent_credential(model) for model in models}
+        assert sent == dict.fromkeys(models, (200, rig.vault.secrets[_BEARER]))
+
+
+def test_an_oidc_reference_in_a_credential_is_sent_as_written_and_never_read(tmp_path: Path) -> None:
+    with (
+        _running_rig(tmp_path, _RELOAD_SECONDS, workers=1, secret_manager=False) as rig,
+        rig.proxy.scenario() as scenario,
+    ):
+        audience: Final = f"integration-audience-{uuid.uuid4().hex}"
+        written: Final = _reference(f"oidc/github/{audience}")
+        model: Final = _openai_model(rig, scenario, _credential(rig, scenario, {"api_key": written}, "openai"))
+
+        assert rig.settles_on(model, (401, written))
+        assert audience not in rig.identity.asked
+
+
+def test_a_credential_deleted_and_created_again_with_the_same_reference_reads_the_current_secret(
+    tmp_path: Path,
+) -> None:
+    with _running_rig(tmp_path, reload_seconds=3600, workers=1) as rig, rig.proxy.scenario() as scenario:
+        rig.vault.secrets[_SHARED] = rig.vault.secrets[_BEARER]
+        values: Final = MappingProxyType({"api_key": _reference(_SHARED)})
+        credential: Final = _credential(rig, scenario, values, "openai")
+        model: Final = _openai_model(rig, scenario, credential)
+        _rewrite(rig, credential, values)
+        old_secret: Final = rig.vault.secrets[_SHARED]
+        assert rig.sent_credential(model) == (200, old_secret)
+
+        _delete_credential(rig.proxy, credential)
+        rig.vault.rotate_bearer()
+        rig.vault.secrets[_SHARED] = rig.vault.secrets[_BEARER]
+        # Held past the Vault client's one second cache, so only Vault can answer the read below.
+        _ = held(lambda: rig.sent_credential(model), lambda sent: sent[1] != old_secret, holding=2, seconds=15)
+
+        rig.proxy.post("/credentials", _body(credential, values, "openai"))
+        assert rig.sent_credential(model) == (200, rig.vault.secrets[_SHARED])
+
+
+def test_a_new_credential_waits_for_a_fresh_read_when_the_last_read_of_its_reference_failed(
+    tmp_path: Path,
+) -> None:
+    with _running_rig(tmp_path, reload_seconds=3600, workers=1) as rig, rig.proxy.scenario() as scenario:
+        rig.vault.secrets[_SHARED] = rig.vault.secrets[_BEARER]
+        values: Final = MappingProxyType({"api_key": _reference(_SHARED)})
+        serving: Final = _credential(rig, scenario, values, "openai")
+        serving_model: Final = _openai_model(rig, scenario, serving)
+        added: Final = _credential(rig, scenario, {"api_key": rig.provider.unhosted_key}, "openai")
+        added_model: Final = _openai_model(rig, scenario, added)
+        assert rig.sent_credential(added_model) == (200, rig.provider.unhosted_key)
+        _delete_credential(rig.proxy, added)
+        # Held past the Vault client's one second cache, so the read the edit below starts reaches Vault.
+        _ = held(
+            lambda: rig.sent_credential(serving_model),
+            lambda sent: sent == (200, rig.vault.secrets[_SHARED]),
+            holding=2,
+            seconds=15,
+        )
+
+        with rig.vault.outage(rig.vault.erroring):
+            _rewrite(rig, serving, values)
+            eventually(lambda: rig.vault.unanswered.count(_SHARED), lambda failed: failed == 1, seconds=10)
+
+        rig.proxy.post("/credentials", _body(added, values, "openai"))
+        assert rig.sent_credential(added_model) == (200, rig.vault.secrets[_SHARED])
+
+
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 240)
+def test_a_worker_started_while_vault_is_paused_serves_its_reference_once_vault_answers(tmp_path: Path) -> None:
+    with _running_rig(tmp_path, _RELOAD_SECONDS, workers=2) as rig, rig.proxy.scenario() as scenario:
+        rig.vault.secrets[_SHARED] = rig.vault.secrets[_BEARER]
+        model: Final = _openai_model(
+            rig, scenario, _credential(rig, scenario, {"api_key": _reference(_SHARED)}, "openai")
+        )
+        plain_model: Final = _openai_model(
+            rig, scenario, _credential(rig, scenario, {"api_key": rig.provider.unhosted_key}, "openai")
+        )
+        assert rig.settles_on(model, (200, rig.vault.secrets[_SHARED]))
+
+        with rig.vault.outage(rig.vault.silent):
+            for pid in rig.owned.worker_pids():
+                rig.owned.kill_worker(pid)
+            assert frozenset(rig.sent_credential(plain_model) for _ in range(6)) == {(200, rig.provider.unhosted_key)}
+
+        assert rig.settles_on(model, (200, rig.vault.secrets[_SHARED]))
+
+
+def test_an_environment_reference_is_served_while_vault_reads_hang_in_every_reader(tmp_path: Path) -> None:
+    with _running_rig(tmp_path, reload_seconds=3600, workers=1) as rig, rig.proxy.scenario() as scenario:
+        rig.vault.secrets.update(dict.fromkeys(_SLOW_NAMES, rig.vault.secrets[_BEARER]))
+        hosted: Final = tuple(
+            _credential(rig, scenario, {"api_key": _reference(name)}, "openai") for name in _SLOW_NAMES
+        )
+        with rig.vault.outage(rig.vault.silent):
+            _ = _openai_model(rig, scenario, hosted[0])
+            eventually(lambda: tuple(rig.vault.unanswered), bool, seconds=10)
+            environment: Final = _credential(rig, scenario, {"api_key": _reference(_UNHOSTED)}, "openai")
+            assert rig.sent_credential(_openai_model(rig, scenario, environment)) == (200, rig.provider.unhosted_key)
+
+
+def test_a_new_credential_waits_for_a_read_of_its_reference_that_is_still_in_flight(tmp_path: Path) -> None:
+    with _running_rig(tmp_path, reload_seconds=3600, workers=1) as rig, rig.proxy.scenario() as scenario:
+        rig.vault.secrets[_SHARED] = rig.vault.secrets[_BEARER]
+        values: Final = MappingProxyType({"api_key": _reference(_SHARED)})
+        serving: Final = _credential(rig, scenario, values, "openai")
+        serving_model: Final = _openai_model(rig, scenario, serving)
+        added: Final = _credential(rig, scenario, {"api_key": rig.provider.unhosted_key}, "openai")
+        added_model: Final = _openai_model(rig, scenario, added)
+        _delete_credential(rig.proxy, added)
+        # Held past the Vault client's one second cache, so the read the edit below starts reaches Vault.
+        _ = held(
+            lambda: rig.sent_credential(serving_model),
+            lambda sent: sent == (200, rig.vault.secrets[_SHARED]),
+            holding=2,
+            seconds=15,
+        )
+
+        with rig.vault.outage(rig.vault.slower):
+            _rewrite(rig, serving, values)
+            eventually(
+                lambda: tuple(name for name, _ in tuple(rig.vault.arrivals)), lambda seen: _SHARED in seen, seconds=10
+            )
+            rig.proxy.post("/credentials", _body(added, values, "openai"))
+            sent: Final = rig.sent_credential(added_model)
+
+        assert sent == (200, rig.vault.secrets[_SHARED])
+
+
+def _absent_reads(rig: _Rig) -> int:
+    return sum(name == _ABSENT for name, _ in tuple(rig.vault.arrivals))
+
+
+def _edit_seconds_while_vault_reads_the_absent_secret(rig: _Rig, name: str, index: int) -> float:
+    reads_before: Final = _absent_reads(rig)
+    eventually(lambda: _absent_reads(rig), lambda reads: reads > reads_before, seconds=15)
+    return timed(lambda: _rewrite(rig, name, {"api_key": f"plain-{index}"})).seconds
+
+
+def test_a_reference_vault_has_no_secret_for_never_holds_up_other_credential_writes(tmp_path: Path) -> None:
+    with _running_rig(tmp_path, _RELOAD_SECONDS, workers=1) as rig, rig.proxy.scenario() as scenario:
+        _ = _credential(rig, scenario, {"api_key": _reference(_ABSENT)}, "openai")
+        plain: Final = _credential(rig, scenario, {"api_key": "plain-0"}, "openai")
+
+        with rig.vault.outage(rig.vault.slower):
+            edits: Final = tuple(
+                _edit_seconds_while_vault_reads_the_absent_secret(rig, plain, index) for index in range(1, 4)
+            )
+
+        assert_cut_short(max(edits), injected_delay=_CAPPED_READ_SECONDS / 2)

@@ -150,7 +150,7 @@ def _references_in(credential: CredentialItem) -> Mapping[str, str]:
 
 
 def _read_references(
-    credential_names: Mapping[str, str], unserved: frozenset[str], in_use: frozenset[str]
+    credential_names: Mapping[str, str], new: frozenset[str], in_use: frozenset[str]
 ) -> Mapping[str, _Secret]:
     from_environment: Final = MappingProxyType(
         {
@@ -163,7 +163,7 @@ def _read_references(
         MappingProxyType(
             {reference: name for reference, name in credential_names.items() if reference not in from_environment}
         ),
-        unserved,
+        new,
         in_use,
     )
     return MappingProxyType({**from_environment, **from_manager})
@@ -180,11 +180,12 @@ def _wait_while_reads_finish(reads: frozenset[Future[_Secret]]) -> None:
 
 
 def _read_from_manager(
-    credential_names: Mapping[str, str], unserved: frozenset[str], in_use: frozenset[str]
+    credential_names: Mapping[str, str], new: frozenset[str], in_use: frozenset[str]
 ) -> Mapping[str, _Secret]:
-    """The secrets read since the last load, by reference, and a new read of each for the next load. A load waits only
-    for references that have no secret yet and no read in flight, while the secret manager keeps answering them. A
-    finished read of a reference no loaded credential uses is dropped, so it cannot hand out an old secret later."""
+    """The secrets read since the last load, by reference, and a new read of each for the next load. A load waits, while
+    the secret manager keeps answering, only for references a credential did not hold before and that no read since
+    the last load gave a secret. A finished read of a reference no loaded credential uses is dropped, so it cannot hand
+    out an old secret later."""
     with _PENDING_READS_LOCK:
         for reference in tuple(
             reference for reference, read in _PENDING_READS.items() if reference not in in_use and read.done()
@@ -208,16 +209,16 @@ def _read_from_manager(
         _PENDING_READS.update(started)
         awaited: Final = MappingProxyType(
             {
-                reference: read
-                for reference, read in started.items()
-                if reference in unserved and finished.get(reference) is None
+                reference: _PENDING_READS[reference]
+                for reference in credential_names
+                if reference in new and finished.get(reference) is None
             }
         )
         _wait_while_reads_finish(frozenset(awaited.values()))
         arrived: Final = MappingProxyType(
             {reference: _PENDING_READS.pop(reference).result() for reference, read in awaited.items() if read.done()}
         )
-    for reference in sorted(in_flight | (awaited.keys() - arrived.keys())):
+    for reference in sorted((in_flight | awaited.keys()) - arrived.keys()):
         verbose_proxy_logger.warning(
             "Credential '%s': the secret manager has not answered for %s", credential_names[reference], reference
         )
@@ -266,11 +267,11 @@ def _written_references(credential: CredentialItem) -> Iterator[str]:
     )
 
 
-def _unserved_references(credential: CredentialItem, loaded: CredentialItem | None) -> Iterator[str]:
+def _new_references(credential: CredentialItem, loaded: CredentialItem | None) -> Iterator[str]:
     return (
         reference
         for key, reference in _references_in(credential).items()
-        if _last_secret(loaded, key, reference) is None
+        if loaded is None or loaded.written_values.get(key) != reference
     )
 
 
@@ -287,12 +288,9 @@ def resolved_credentials(credentials: Sequence[CredentialItem]) -> tuple[Credent
     with_loaded: Final = tuple(
         (credential, loaded_by_name.get(credential.credential_name)) for credential in credentials
     )
-    unserved: Final = frozenset(
-        chain.from_iterable(_unserved_references(credential, loaded) for credential, loaded in with_loaded)
-    )
     secrets: Final = _read_references(
         MappingProxyType(dict(chain.from_iterable(_names_by_reference(credential) for credential in credentials))),
-        unserved,
+        frozenset(chain.from_iterable(_new_references(credential, loaded) for credential, loaded in with_loaded)),
         frozenset(chain.from_iterable(_written_references(credential) for credential in litellm.credential_list)),
     )
     return tuple(_resolved(credential, loaded, secrets) for credential, loaded in with_loaded)
