@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -24,13 +25,14 @@ from integration._support.client import (
     JSON_OBJECT,
     Gateway,
     Scenario,
+    eventually,
     gateway_from_environment,
     held,
     list_value,
     object_value,
 )
 from integration._support.openai_wire import chat_reply, openai_error
-from integration._support.process import owned_proxy
+from integration._support.process import OwnedProxy, graceful_stop_seconds, owned_proxy_process
 from integration._support.sigv4 import signature
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
@@ -59,6 +61,10 @@ def _reference(name: str) -> str:
 @dataclass(frozen=True, slots=True)
 class _Vault:
     secrets: dict[str, str] = field(default_factory=dict)
+    failing: threading.Event = field(default_factory=threading.Event)
+    silent: threading.Event = field(default_factory=threading.Event)
+    answering_again: threading.Event = field(default_factory=threading.Event)
+    unanswered: list[str] = field(default_factory=list)
 
     def respond(self, request: Request) -> Reply:
         if (request.method, request.target) == ("POST", "/v1/auth/approle/login"):
@@ -68,10 +74,28 @@ class _Vault:
             return Reply(body=json.dumps({"auth": {"client_token": _VAULT_TOKEN, "lease_duration": 3600}}).encode())
         if request.headers.get("x-vault-token") != _VAULT_TOKEN:
             return Reply(status=403, body=b'{"errors": ["permission denied"]}')
-        value: Final = self.secrets.get(request.target.removeprefix(_SECRET_PATH))
+        name: Final = request.target.removeprefix(_SECRET_PATH)
+        if self.silent.is_set():
+            self.unanswered.append(name)
+            self.answering_again.wait(timeout=60)
+        if self.failing.is_set():
+            self.unanswered.append(name)
+            return Reply(status=503, body=b'{"errors": ["Vault is sealed"]}')
+        value: Final = self.secrets.get(name)
         if value is None:
             return Reply(status=404, body=b'{"errors": []}')
         return Reply(body=json.dumps({"data": {"data": {"key": value}, "metadata": {"version": 1}}}).encode())
+
+    @contextmanager
+    def outage(self, kind: threading.Event) -> Iterator[None]:
+        self.answering_again.clear()
+        self.unanswered.clear()
+        kind.set()
+        try:
+            yield
+        finally:
+            kind.clear()
+            self.answering_again.set()
 
     def rotate_aws_keys(self) -> None:
         self.secrets.update(
@@ -132,10 +156,14 @@ def _marker_in(body: bytes) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _Rig:
-    proxy: Gateway
+    owned: OwnedProxy
     vault: _Vault
     provider: _Provider
     provider_url: str
+
+    @property
+    def proxy(self) -> Gateway:
+        return self.owned.gateway
 
     def sent_credential(self, model: str) -> tuple[int, str]:
         marker: Final = uuid.uuid4().hex
@@ -186,7 +214,7 @@ def _running_rig(directory: Path, reload_seconds: int, workers: int) -> Iterator
         gateway_from_environment() as gateway,
         wire_server(vault.respond) as vault_wire,
         wire_server(provider.respond) as provider_wire,
-        owned_proxy(
+        owned_proxy_process(
             gateway,
             directory,
             {
@@ -201,9 +229,9 @@ def _running_rig(directory: Path, reload_seconds: int, workers: int) -> Iterator
             },
             config=configuration,
             workers=workers,
-        ) as proxy,
+        ) as owned,
     ):
-        yield _Rig(proxy, vault, provider, provider_wire.url)
+        yield _Rig(owned, vault, provider, provider_wire.url)
 
 
 @pytest.fixture(scope="module")
@@ -360,6 +388,43 @@ def test_an_unresolved_reference_never_falls_back_to_the_ambient_provider_key(ri
         assert rig.settles_on(model, (401, _reference(_ABSENT)))
 
 
+def test_a_vault_outage_keeps_the_last_secret_in_use_until_vault_is_back(rig: _Rig) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = _bedrock_model(rig, scenario, _aws_credential(rig, scenario))
+        assert rig.settles_on(model, (200, rig.aws_credential()))
+
+        with rig.vault.outage(rig.vault.failing):
+            eventually(lambda: rig.vault.unanswered.count(_SECRET_KEY), lambda reads: reads >= 4, seconds=30)
+            assert rig.settles_on(model, (200, rig.aws_credential()))
+
+        rig.vault.rotate_aws_keys()
+        assert rig.settles_on(model, (200, rig.aws_credential()))
+
+
+def test_a_vault_that_never_answers_does_not_hold_up_other_credentials(tmp_path: Path) -> None:
+    with _running_rig(tmp_path, _RELOAD_SECONDS, workers=1) as rig, rig.proxy.scenario() as scenario:
+        model: Final = _openai_model(
+            rig, scenario, _credential(rig, scenario, {"api_key": _reference(_BEARER)}, "openai")
+        )
+        plain: Final = _credential(rig, scenario, {"api_key": "not-the-key-yet"}, "openai")
+        plain_model: Final = _openai_model(rig, scenario, plain)
+        assert rig.settles_on(model, (200, rig.vault.secrets[_BEARER]))
+
+        with rig.vault.outage(rig.vault.silent):
+            eventually(lambda: tuple(rig.vault.unanswered), bool, seconds=30)
+            edited: Final = rig.proxy.request(
+                "PATCH",
+                f"/credentials/{plain}",
+                {"credential_values": {"api_key": rig.provider.unhosted_key}, "credential_info": {}},
+            )
+            assert edited.status_code == 200, edited.text
+            assert rig.sent_credential(plain_model) == (200, rig.provider.unhosted_key)
+            assert rig.sent_credential(model) == (200, rig.vault.secrets[_BEARER])
+
+        rig.vault.rotate_bearer()
+        assert rig.settles_on(model, (200, rig.vault.secrets[_BEARER]))
+
+
 def test_only_a_proxy_admin_can_write_a_reference(rig: _Rig) -> None:
     with rig.proxy.scenario() as scenario:
         key: Final = scenario.key(user_id=scenario.user(user_role="internal_user"), allowed_routes=["/credentials*"])
@@ -421,3 +486,20 @@ def test_a_written_reference_is_used_before_any_reload(tmp_path: Path) -> None:
         _delete_credential(rig.proxy, credential)
         rig.proxy.post("/credentials", _body(credential, {"api_key": _reference(_UNHOSTED)}, "openai"))
         assert rig.sent_credential(model) == (200, rig.provider.unhosted_key)
+
+
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+def test_a_worker_that_starts_after_the_reference_was_stored_never_waits_for_a_reload(tmp_path: Path) -> None:
+    saved_in_the_ui: Final = f"CREDENTIAL_REF_SAVED_KEY_{uuid.uuid4().hex.upper()}"
+    with _running_rig(tmp_path, reload_seconds=3600, workers=2) as rig, rig.proxy.scenario() as scenario:
+        rig.proxy.post("/config/update", {"environment_variables": {saved_in_the_ui: rig.provider.unhosted_key}})
+        scenario.cleanups.callback(rig.proxy.post, "/config/update", {"environment_variables": {saved_in_the_ui: None}})
+        vault_model, saved_model = (
+            _openai_model(rig, scenario, _credential(rig, scenario, {"api_key": _reference(name)}, "openai"))
+            for name in (_BEARER, saved_in_the_ui)
+        )
+        rig.vault.rotate_bearer()
+        for pid in rig.owned.worker_pids():
+            rig.owned.kill_worker(pid)
+        assert frozenset(rig.sent_credential(vault_model) for _ in range(8)) == {(200, rig.vault.secrets[_BEARER])}
+        assert frozenset(rig.sent_credential(saved_model) for _ in range(8)) == {(200, rig.provider.unhosted_key)}

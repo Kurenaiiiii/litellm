@@ -1,14 +1,18 @@
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 import litellm
+from litellm.proxy.common_utils import credential_hydration
 from litellm.proxy.common_utils.credential_hydration import (
     effective_server_owned_wif_fields,
     hydrate_named_credential_authoritative,
     named_credential_wif_fields,
-    resolved_credential,
+    resolved_credentials,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.types.utils import CredentialItem
@@ -93,7 +97,7 @@ def test_a_reference_is_served_as_its_secret_and_still_reads_back_as_written(mon
         aws_access_key_id="os.environ/HYDRATION_TEST_ACCESS_KEY", aws_region_name="us-west-2"
     )
 
-    served: Final = resolved_credential(stored)
+    (served,) = resolved_credentials((stored,))
 
     assert served.credential_values == {"aws_access_key_id": "AKIA-from-env", "aws_region_name": "us-west-2"}
     assert served.written_values == stored.credential_values
@@ -109,7 +113,9 @@ def test_a_secret_pointer_field_is_left_for_the_identity_source_to_read(monkeypa
     monkeypatch.setenv("HYDRATION_TEST_CLIENT_SECRET", "keycloak-secret")
     pointer: Final = {"anthropic_keycloak_client_secret_ref": "os.environ/HYDRATION_TEST_CLIENT_SECRET"}
 
-    assert resolved_credential(_bedrock_credential(**pointer)).credential_values == pointer
+    (served,) = resolved_credentials((_bedrock_credential(**pointer),))
+
+    assert served.credential_values == pointer
 
 
 @pytest.mark.parametrize(
@@ -128,7 +134,87 @@ def test_a_reference_without_a_value_stays_as_written_beside_the_ones_that_resol
         "aws_access_key_id": "os.environ/HYDRATION_TEST_ACCESS_KEY",
     }
 
-    served: Final = resolved_credential(_bedrock_credential(**written))
+    (served,) = resolved_credentials((_bedrock_credential(**written),))
 
     assert served.credential_values == {"aws_secret_access_key": reference, "aws_access_key_id": "AKIA-from-env"}
     assert served.written_values == written
+
+
+@pytest.mark.parametrize(
+    "failure", [None, "", ConnectionError("secret manager is down")], ids=["none", "empty", "error"]
+)
+def test_a_failed_read_keeps_the_last_secret_of_the_same_reference_only(
+    failure: str | ConnectionError | None, monkeypatch: pytest.MonkeyPatch
+):
+    read: Final = MagicMock(side_effect=lambda reference: {"os.environ/FIRST": "AKIA-first"}[reference])
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    stored: Final = _bedrock_credential(aws_access_key_id="os.environ/FIRST")
+    monkeypatch.setattr(litellm, "credential_list", list(resolved_credentials((stored,))))
+
+    read.side_effect = [failure, failure]
+    (during_outage,) = resolved_credentials((stored,))
+    (pointed_elsewhere,) = resolved_credentials((_bedrock_credential(aws_access_key_id="os.environ/SECOND"),))
+
+    assert during_outage.credential_values == {"aws_access_key_id": "AKIA-first"}
+    assert during_outage.written_values == stored.credential_values
+    assert pointed_elsewhere.credential_values == {"aws_access_key_id": "os.environ/SECOND"}
+
+
+def _until(condition: Callable[[], bool]) -> bool:
+    return any(condition() or threading.Event().wait(0.01) for _ in range(1000))
+
+
+def test_a_read_that_hangs_holds_up_one_load_and_is_not_started_again(monkeypatch: pytest.MonkeyPatch):
+    answer: Final = threading.Event()
+    started: Final[list[str]] = []
+
+    def read(reference: str) -> str:
+        started.append(reference)
+        if reference == "os.environ/HUNG":
+            answer.wait(timeout=60)
+        return f"secret of {reference}"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 0.2)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    hung: Final = _bedrock_credential(aws_access_key_id="os.environ/HUNG", aws_region_name="os.environ/QUICK")
+    quick: Final = "secret of os.environ/QUICK"
+
+    try:
+        (first,) = resolved_credentials((hung,))
+        assert first.credential_values == {"aws_access_key_id": "os.environ/HUNG", "aws_region_name": quick}
+
+        monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 60)
+        with ThreadPoolExecutor(max_workers=1) as caller:
+            (second,) = caller.submit(resolved_credentials, (hung,)).result(timeout=10)
+        assert second.credential_values == first.credential_values
+    finally:
+        answer.set()
+
+    assert _until(
+        lambda: (
+            resolved_credentials((hung,))[0].credential_values
+            == {"aws_access_key_id": "secret of os.environ/HUNG", "aws_region_name": quick}
+        )
+    )
+    assert started.count("os.environ/HUNG") == 1
+
+
+def test_references_are_read_side_by_side(monkeypatch: pytest.MonkeyPatch):
+    both_in_flight: Final = threading.Barrier(2)
+
+    def read(reference: str) -> str:
+        both_in_flight.wait(timeout=10)
+        return f"secret of {reference}"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(litellm, "credential_list", [])
+
+    (served,) = resolved_credentials(
+        (_bedrock_credential(aws_access_key_id="os.environ/ONE", aws_secret_access_key="os.environ/TWO"),)
+    )
+
+    assert served.credential_values == {
+        "aws_access_key_id": "secret of os.environ/ONE",
+        "aws_secret_access_key": "secret of os.environ/TWO",
+    }

@@ -4850,6 +4850,28 @@ async def test_ProxyConfig_get_credentials_follows_a_reference_to_its_current_se
 
 
 @pytest.mark.asyncio
+async def test_ProxyConfig_get_credentials_resolves_a_name_the_stored_config_puts_in_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    pc = ProxyConfig()
+    fake_prisma = _fake_prisma_with_encrypted_credential("openai-cred", "os.environ/CREDENTIAL_SAVED_IN_UI_KEY")
+    _stub_add_deployment_collaborators(monkeypatch, pc, fake_prisma)
+    monkeypatch.delenv("CREDENTIAL_SAVED_IN_UI_KEY", raising=False)
+
+    async def config_that_applies_the_saved_variable(*args: object, **kwargs: object) -> dict[str, object]:
+        monkeypatch.setenv("CREDENTIAL_SAVED_IN_UI_KEY", "sk-saved-in-ui")
+        return {}
+
+    monkeypatch.setattr(pc, "get_config", config_that_applies_the_saved_variable)
+
+    await pc.get_credentials(prisma_client=fake_prisma)
+
+    assert CredentialAccessor.get_credential_values("openai-cred") == {"api_key": "sk-saved-in-ui"}
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig_get_credentials_loads_the_others_when_one_reference_is_unreadable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

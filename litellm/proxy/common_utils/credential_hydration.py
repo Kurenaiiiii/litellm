@@ -6,13 +6,15 @@ in-memory list has not yet picked up a credential another pod just wrote or upda
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import chain
 from types import MappingProxyType
-from typing import Final, cast  # noqa: TID251  # narrows untyped credential values at the decrypt boundary
+from typing import Final, TypeAlias, cast  # noqa: TID251  # narrows untyped credential values at the decrypt boundary
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import CREDENTIAL_REFERENCE_READ_SECONDS, CREDENTIAL_REFERENCE_READERS
 from litellm.litellm_core_utils.clientside_credential_handler import clientside_credential_keys
 from litellm.models.credentials import ResolvedCredentialItem
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
@@ -57,6 +59,9 @@ def write_touches_federation_surface(incoming: Mapping[str, object] | None) -> b
     return incoming is not None and not _FEDERATION_SURFACE_FIELDS.isdisjoint(incoming.keys())
 
 
+_Secret: TypeAlias = str | bool | None
+
+
 def stored_credential_provider(credential_provider: object) -> str | None:
     """The dashboard stores its display casing (``Anthropic``) on credentials it creates, so the
     provider a credential names is the lowercased value when that is a litellm provider id."""
@@ -93,7 +98,7 @@ def environment_reference(key: str, value: object) -> str | None:
     return None
 
 
-def _referenced_secret(credential_name: str, reference: str) -> str | bool | None:
+def _referenced_secret(credential_name: str, reference: str) -> _Secret:
     try:
         secret: Final = get_secret(reference)
     except Exception as e:  # noqa: BLE001  # one unreadable reference must not stop the other credentials loading
@@ -107,31 +112,91 @@ def _referenced_secret(credential_name: str, reference: str) -> str | bool | Non
     return secret
 
 
-def resolved_credential(credential: CredentialItem) -> CredentialItem:
-    references: Final = MappingProxyType(
+_REFERENCE_READERS: Final = ThreadPoolExecutor(
+    max_workers=CREDENTIAL_REFERENCE_READERS, thread_name_prefix="credential-reference"
+)
+_LATE_READS: Final[dict[str, Future[_Secret]]] = {}  # mutable-ok: reads a later load picks up instead of repeating
+
+
+def _references_in(credential: CredentialItem) -> Mapping[str, str]:
+    return MappingProxyType(
         {
             key: reference
             for key, value in credential.credential_values.items()
             if (reference := environment_reference(key, value)) is not None
         }
     )
-    secrets: Final = MappingProxyType(
+
+
+def _read_references(credential_names: Mapping[str, str]) -> Mapping[str, _Secret]:
+    """The secrets that arrive in time, by reference. A load waits once for a slow read, and the next load that
+    needs the reference takes that read's result, so a secret manager that hangs holds up one load and not all."""
+    late: Final = MappingProxyType(
+        {reference: _LATE_READS.pop(reference) for reference in credential_names if reference in _LATE_READS}
+    )
+    started: Final = MappingProxyType(
         {
-            key: secret
-            for key, reference in references.items()
-            if (secret := _referenced_secret(credential.credential_name, reference)) is not None
+            reference: _REFERENCE_READERS.submit(_referenced_secret, name, reference)
+            for reference, name in credential_names.items()
+            if reference not in late
         }
     )
-    if not secrets:
+    _ = wait(started.values(), timeout=CREDENTIAL_REFERENCE_READ_SECONDS)
+    reads: Final = MappingProxyType({**late, **started})
+    unfinished: Final = MappingProxyType({reference: read for reference, read in reads.items() if not read.done()})
+    _LATE_READS.update(unfinished)
+    for reference in unfinished:
+        verbose_proxy_logger.warning(
+            "Credential '%s': the secret manager has not answered for %s", credential_names[reference], reference
+        )
+    return MappingProxyType(
+        {reference: read.result() for reference, read in reads.items() if reference not in unfinished}
+    )
+
+
+def _served_value(secret: _Secret, loaded: CredentialItem | None, key: str, reference: str) -> object:
+    if secret is not None:
+        return secret
+    if loaded is None or loaded.written_values.get(key) != reference:
+        return None
+    return loaded.credential_values[key]
+
+
+def _resolved(
+    credential: CredentialItem, loaded: CredentialItem | None, secrets: Mapping[str, _Secret]
+) -> CredentialItem:
+    references: Final = _references_in(credential)
+    served: Final = MappingProxyType(
+        {
+            key: value
+            for key, reference in references.items()
+            if (value := _served_value(secrets.get(reference), loaded, key, reference)) is not None
+        }
+    )
+    if not served:
         return credential
     return ResolvedCredentialItem(
         credential_name=credential.credential_name,
         display_name=credential.display_name,
-        credential_values={**credential.credential_values, **secrets},
+        credential_values={**credential.credential_values, **served},
         credential_info=credential.credential_info,  # pyright: ignore[reportUnknownMemberType]  # untyped credential field
         source=credential.source,
         references=references,
     )
+
+
+def _names_by_reference(credential: CredentialItem) -> Iterator[tuple[str, str]]:
+    return ((reference, credential.credential_name) for reference in _references_in(credential).values())
+
+
+def resolved_credentials(credentials: Sequence[CredentialItem]) -> tuple[CredentialItem, ...]:
+    """The credentials as requests use them. A reference that cannot be read keeps the secret it last gave, or stays
+    as written when it never gave one, so the provider rejects it."""
+    loaded: Final = MappingProxyType({credential.credential_name: credential for credential in litellm.credential_list})
+    secrets: Final = _read_references(
+        MappingProxyType(dict(chain.from_iterable(_names_by_reference(credential) for credential in credentials)))
+    )
+    return tuple(_resolved(credential, loaded.get(credential.credential_name), secrets) for credential in credentials)
 
 
 async def hydrate_named_credential_authoritative(

@@ -56,7 +56,7 @@ from litellm.proxy.common_utils.credential_hydration import (
     environment_reference,
     hydrate_named_credential_authoritative,
     named_credential_wif_fields,
-    resolved_credential,
+    resolved_credentials,
     stored_credential_provider,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -241,7 +241,7 @@ async def _sync_in_memory_credential(credential: CredentialItem, credential_name
         credential_values=in_memory_values,
         credential_info=in_memory_info,
     )
-    CredentialAccessor.upsert_credentials([await asyncio.to_thread(resolved_credential, updated_in_memory)])
+    CredentialAccessor.upsert_credentials(list(await asyncio.to_thread(resolved_credentials, (updated_in_memory,))))
 
 
 class CredentialHelperUtils:
@@ -433,7 +433,9 @@ async def create_credential(
                 raise HTTPException(status_code=409, detail=_credential_exists_detail(credential.credential_name))
 
             ## ADD TO LITELLM ##
-            CredentialAccessor.upsert_credentials([await asyncio.to_thread(resolved_credential, processed_credential)])
+            CredentialAccessor.upsert_credentials(
+                list(await asyncio.to_thread(resolved_credentials, (processed_credential,)))
+            )
 
         return {"success": True, "message": "Credential created successfully"}
     except Exception as e:

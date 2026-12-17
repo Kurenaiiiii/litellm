@@ -601,7 +601,7 @@ from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
 from litellm.proxy.common_utils.credential_hydration import (
     decrypted_or_stored,
     environment_reference,
-    resolved_credential,
+    resolved_credentials,
 )
 from litellm.proxy.common_utils.custom_openapi_spec import JsonObject
 from litellm.proxy.common_utils.debug_utils import init_verbose_loggers
@@ -9941,9 +9941,10 @@ class ProxyConfig:
     async def get_credentials(self, prisma_client: PrismaClient):
         try:
             stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
-            decrypted: Final = tuple(self.decrypt_credentials(cred) for cred in stored)
-            credentials: Final = await asyncio.to_thread(lambda: list(map(resolved_credential, decrypted)))
-            await self.delete_credentials(credentials)  # delete credentials that are not in the all-up list
+            decrypted: Final = [self.decrypt_credentials(cred) for cred in stored]
+            # reads the config, which applies the environment variables saved in the UI that references can name
+            await self.delete_credentials(decrypted)  # delete credentials that are not in the all-up list
+            credentials: Final = list(await asyncio.to_thread(resolved_credentials, decrypted))
             CredentialAccessor.upsert_credentials(credentials)  # upsert credentials that are in the all-up list
         except Exception as e:
             verbose_proxy_logger.exception(

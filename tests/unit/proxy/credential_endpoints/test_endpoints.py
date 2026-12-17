@@ -29,7 +29,7 @@ from litellm.models.credentials import (
 )
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.credential_hydration import resolved_credential
+from litellm.proxy.common_utils.credential_hydration import resolved_credentials
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
 from litellm.proxy.credential_endpoints.endpoints import (
     _decode_flow_handle,
@@ -654,7 +654,7 @@ def test_update_credential_keeps_following_a_reference_the_patch_does_not_touch(
         credential_values={"api_key": reference, "api_base": "https://old.example"},
         credential_info={},
     )
-    update_by_name = _serve_credential(credential_store, stored, in_memory=(resolved_credential(stored),))
+    update_by_name = _serve_credential(credential_store, stored, in_memory=resolved_credentials((stored,)))
     read_back: Final = _call_as("GET", "/credentials/by_name/existing").json()["credential_values"]
     monkeypatch.setenv("CREDENTIAL_ENDPOINT_TEST_KEY", "sk-rotated")
 
