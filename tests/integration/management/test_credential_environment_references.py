@@ -589,10 +589,10 @@ def test_a_worker_that_starts_against_a_slow_vault_serves_every_stored_reference
         assert sent == dict.fromkeys(models, (200, rig.vault.secrets[_BEARER]))
 
 
-@pytest.mark.timeout(2 * graceful_stop_seconds() + 300)
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 400)
 def test_a_load_stops_waiting_for_a_slow_vault_at_the_load_cap(tmp_path: Path) -> None:
     with (
-        _running_rig(tmp_path, reload_seconds=3600, workers=1, client_timeout=120) as rig,
+        _running_rig(tmp_path, _RELOAD_SECONDS, workers=2, client_timeout=120) as rig,
         rig.proxy.scenario() as scenario,
     ):
         credentials: Final = tuple(
@@ -600,21 +600,25 @@ def test_a_load_stops_waiting_for_a_slow_vault_at_the_load_cap(tmp_path: Path) -
         )
         models: Final = tuple(_openai_model(rig, scenario, credential) for credential in credentials)
         rig.vault.secrets.update(dict.fromkeys(_CAPPED_NAMES, rig.vault.secrets[_BEARER]))
+        control: Final = timed(lambda: rig.owned.kill_worker(min(rig.owned.worker_pids())))
 
         with rig.vault.outage(rig.vault.slower):
-            started: Final = time.monotonic()
-            _ = _openai_model(rig, scenario, credentials[0])
-            waited: Final = time.monotonic() - started
-        assert_enforced_within(waited, configured=_LOAD_CAP_SECONDS, slack=10)
-
-        eventually(
-            lambda: sum(name in _CAPPED_NAMES for name, _ in tuple(rig.vault.answered)),
-            lambda answered: answered >= len(_CAPPED_NAMES),
-            seconds=30,
+            capped: Final = timed(lambda: rig.owned.kill_worker(control.value))
+        assert_enforced_within(
+            capped.seconds - control.seconds,
+            configured=_LOAD_CAP_SECONDS,
+            slack=10,
+            not_before=_LOAD_CAP_SECONDS / 2,
         )
-        _ = _openai_model(rig, scenario, credentials[0])
-        sent: Final = {model: rig.sent_credential(model) for model in models}
-        assert sent == dict.fromkeys(models, (200, rig.vault.secrets[_BEARER]))
+
+        expected: Final = dict.fromkeys(models, (200, rig.vault.secrets[_BEARER]))
+        served: Final = held(
+            lambda: {model: rig.sent_credential(model) for model in models},
+            lambda sent: sent == expected,
+            holding=_RELOAD_SECONDS + 1,
+            seconds=15 * _RELOAD_SECONDS,
+        )
+        assert served == expected
 
 
 def test_an_oidc_reference_in_a_credential_is_sent_as_written_and_never_read(tmp_path: Path) -> None:
