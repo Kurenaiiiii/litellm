@@ -325,6 +325,39 @@ def test_a_load_stops_waiting_for_a_slow_secret_manager_at_the_load_deadline(mon
     assert set(served.credential_values.values()) & set(written.values())
 
 
+def _until_read(reference: str) -> bool:
+    return _until(
+        lambda: (
+            reference in credential_hydration._PENDING_READS and credential_hydration._PENDING_READS[reference].done()
+        )
+    )
+
+
+@pytest.mark.parametrize("still_loaded", [True, False], ids=["read_failed", "credential_deleted"])
+def test_a_new_credential_never_takes_an_earlier_read_that_failed_or_that_nothing_used(
+    still_loaded: bool, monkeypatch: pytest.MonkeyPatch
+):
+    reference: Final = f"os.environ/HYDRATION_TEST_EARLIER_READ_{still_loaded}"
+    held: Final = {reference: "AKIA-first"}  # mutable-ok: the secret the manager holds, changed by the test
+    monkeypatch.setattr(credential_hydration, "get_secret", lambda name: held[name])
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    first: Final = CredentialItem(credential_name="first", credential_values={"api_key": reference}, credential_info={})
+    monkeypatch.setattr(litellm, "credential_list", list(resolved_credentials((first,))))
+    held[reference] = None if still_loaded else "AKIA-stale"
+    _ = resolved_credentials((first,))
+    assert _until_read(reference)
+    if not still_loaded:
+        monkeypatch.setattr(litellm, "credential_list", [])
+    held[reference] = "AKIA-current"
+
+    (created,) = resolved_credentials(
+        (CredentialItem(credential_name="second", credential_values={"api_key": reference}, credential_info={}),)
+    )
+
+    assert created.credential_values == {"api_key": "AKIA-current"}
+
+
 def test_references_are_read_side_by_side(monkeypatch: pytest.MonkeyPatch):
     both_in_flight: Final = threading.Barrier(2)
 

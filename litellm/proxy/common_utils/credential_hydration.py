@@ -141,7 +141,9 @@ def _read_locally(reference: str) -> bool:
     )
 
 
-def _read_references(credential_names: Mapping[str, str], unserved: frozenset[str]) -> Mapping[str, _Secret]:
+def _read_references(
+    credential_names: Mapping[str, str], unserved: frozenset[str], in_use: frozenset[str]
+) -> Mapping[str, _Secret]:
     from_environment: Final = MappingProxyType(
         {
             reference: _referenced_secret(name, reference)
@@ -154,6 +156,7 @@ def _read_references(credential_names: Mapping[str, str], unserved: frozenset[st
             {reference: name for reference, name in credential_names.items() if reference not in from_environment}
         ),
         unserved,
+        in_use,
     )
     return MappingProxyType({**from_environment, **from_manager})
 
@@ -168,10 +171,17 @@ def _wait_while_reads_finish(reads: frozenset[Future[_Secret]]) -> None:
         pending = frozenset(read for read in pending if not read.done())
 
 
-def _read_from_manager(credential_names: Mapping[str, str], unserved: frozenset[str]) -> Mapping[str, _Secret]:
+def _read_from_manager(
+    credential_names: Mapping[str, str], unserved: frozenset[str], in_use: frozenset[str]
+) -> Mapping[str, _Secret]:
     """The secrets read since the last load, by reference, and a new read of each for the next load. A load waits only
-    for references that have no secret yet and no read in flight, while the secret manager keeps answering them."""
+    for references that have no secret yet and no read in flight, while the secret manager keeps answering them. A
+    finished read of a reference no loaded credential uses is dropped, so it cannot hand out an old secret later."""
     with _PENDING_READS_LOCK:
+        for reference in tuple(
+            reference for reference, read in _PENDING_READS.items() if reference not in in_use and read.done()
+        ):
+            _ = _PENDING_READS.pop(reference)
         finished: Final = MappingProxyType(
             {
                 reference: _PENDING_READS.pop(reference).result()
@@ -189,7 +199,11 @@ def _read_from_manager(credential_names: Mapping[str, str], unserved: frozenset[
         )
         _PENDING_READS.update(started)
         awaited: Final = MappingProxyType(
-            {reference: read for reference, read in started.items() if reference in unserved - finished.keys()}
+            {
+                reference: read
+                for reference, read in started.items()
+                if reference in unserved and finished.get(reference) is None
+            }
         )
         _wait_while_reads_finish(frozenset(awaited.values()))
         arrived: Final = MappingProxyType(
@@ -236,6 +250,14 @@ def _resolved(
     )
 
 
+def _written_references(credential: CredentialItem) -> Iterator[str]:
+    return (
+        reference
+        for key, value in credential.written_values.items()
+        if (reference := environment_reference(key, value)) is not None
+    )
+
+
 def _unserved_references(credential: CredentialItem, loaded: CredentialItem | None) -> Iterator[str]:
     return (
         reference
@@ -263,6 +285,7 @@ def resolved_credentials(credentials: Sequence[CredentialItem]) -> tuple[Credent
     secrets: Final = _read_references(
         MappingProxyType(dict(chain.from_iterable(_names_by_reference(credential) for credential in credentials))),
         unserved,
+        frozenset(chain.from_iterable(_written_references(credential) for credential in litellm.credential_list)),
     )
     return tuple(_resolved(credential, loaded, secrets) for credential, loaded in with_loaded)
 
