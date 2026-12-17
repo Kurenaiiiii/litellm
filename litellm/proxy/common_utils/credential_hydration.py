@@ -88,7 +88,6 @@ def decrypted_credential(db_credential: CredentialItem) -> CredentialItem:
 
 
 def environment_reference(key: str, value: object) -> str | None:
-    """The ``os.environ/<NAME>`` text stored under ``key``, or None for a value that is used as written."""
     if isinstance(value, str) and value.startswith("os.environ/") and not holds_secret_pointer(key):
         return value
     return None
@@ -109,7 +108,6 @@ def _referenced_secret(credential_name: str, reference: str) -> str | bool | Non
 
 
 def resolved_credential(credential: CredentialItem) -> CredentialItem:
-    """The credential as requests use it. A reference with no value stays as written, so the provider rejects it."""
     references: Final = MappingProxyType(
         {
             key: reference

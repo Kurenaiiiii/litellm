@@ -138,7 +138,6 @@ class _Rig:
     provider_url: str
 
     def sent_credential(self, model: str) -> tuple[int, str]:
-        """The proxy's status for one chat call, and the credential the provider saw on it."""
         marker: Final = uuid.uuid4().hex
         response: Final = self.proxy.request(
             "POST",
@@ -149,7 +148,6 @@ class _Rig:
         return response.status_code, self.provider.sent.get(marker, "nothing reached the provider")
 
     def settles_on(self, model: str, outcome: tuple[int, str]) -> bool:
-        """Whether calls on every worker end in ``outcome``, and keep doing so across a reload."""
         return held(
             lambda: frozenset(self.sent_credential(model) for _ in range(6)),
             lambda seen: seen == frozenset({outcome}),
@@ -282,7 +280,6 @@ def _openai_model(rig: _Rig, scenario: Scenario, credential: str) -> str:
 
 
 def _read_values(rig: _Rig, name: str) -> tuple[httpx.Response, httpx.Response, frozenset[str]]:
-    """Both read endpoints' responses, and every distinct set of values they show for ``name``."""
     by_name: Final = rig.proxy.request("GET", f"/credentials/by_name/{name}", headers=_CLOSE)
     listing: Final = rig.proxy.request("GET", "/credentials", headers=_CLOSE)
     listed: Final = tuple(

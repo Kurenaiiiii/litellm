@@ -35,13 +35,10 @@ class CredentialItem(CredentialBase):
 
     @property
     def written_values(self) -> Mapping[str, object]:
-        """The values as they were written, with ``os.environ/`` references unresolved."""
         return self.credential_values
 
 
 class ResolvedCredentialItem(CredentialItem):
-    """A credential loaded for serving: ``credential_values`` hold the secrets that ``references`` name."""
-
     model_config = ConfigDict(frozen=True)
 
     references: Mapping[str, str] = Field(exclude=True)
