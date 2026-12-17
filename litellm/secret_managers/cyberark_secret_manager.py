@@ -232,7 +232,9 @@ class CyberArkSecretManager(BaseSecretManager):
             return None
 
     def cached_secret(self, secret_name: str) -> str | None:
-        cached: Final[object] = self.cache.get_cache(secret_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InMemoryCache.get_cache is untyped
+        if self.cache.evict_element_if_expired(secret_name):
+            return None
+        cached: Final[object] = self.cache.cache_dict.get(secret_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # cache_dict is untyped legacy state
         return cached if isinstance(cached, str) else None
 
     def forget_cached_secret(self, secret_name: str) -> None:

@@ -90,10 +90,8 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
             self.always_read_secret_manager = always_read_secret_manager or False
 
     def cached_secret(self, secret_name: str) -> str | None:
-        if self.always_read_secret_manager is True:
-            return None
-        cached: Final[object] = self.cache.get_cache(secret_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InMemoryCache.get_cache is untyped
-        return cached if isinstance(cached, str) else None
+        cached, value = self._read_cached_secret(secret_name)
+        return value if cached else None
 
     def forget_cached_secret(self, secret_name: str) -> None:
         self._invalidate_secret_cache(secret_name)

@@ -198,16 +198,22 @@ def _google_holding(monkeypatch: pytest.MonkeyPatch, secret_name: str, value: st
     ],
     ids=["vault", "cyberark", "google"],
 )
-def test_a_cached_secret_is_read_while_another_thread_waits_on_the_secret_manager(
+@pytest.mark.parametrize(
+    "stored",
+    ["cached-value", '{"type": "service_account", "project_id": "handler-test"}', "12345"],
+    ids=["text", "json", "digits"],
+)
+def test_a_cached_secret_is_read_as_stored_while_another_thread_waits_on_the_secret_manager(
     holding: Callable[[pytest.MonkeyPatch, str, str], object],
     key_manager: KeyManagementSystem,
     busy: AbstractContextManager[bool],
+    stored: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)
     monkeypatch.setattr(litellm, "secret_manager_client", None)
     monkeypatch.setattr(litellm, "_key_management_system", None)
-    client: Final = holding(monkeypatch, "HANDLER_TEST_CACHED", "cached-value")
+    client: Final = holding(monkeypatch, "HANDLER_TEST_CACHED", stored)
     held: Final = threading.Event()
     release: Final = threading.Event()
 
@@ -226,4 +232,4 @@ def test_a_cached_secret_is_read_while_another_thread_waits_on_the_secret_manage
         release.set()
         readers.shutdown()
     waiting.result()
-    assert value == "cached-value"
+    assert value == stored
