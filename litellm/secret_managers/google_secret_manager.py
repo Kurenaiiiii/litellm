@@ -89,6 +89,13 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
             # by default this should be False, we want to use in memory caching for this. It's a bad idea to fetch from secret manager for all requests
             self.always_read_secret_manager = always_read_secret_manager or False
 
+    def cached_secret(self, secret_name: str) -> str | None:
+        """The value this client holds in its cache for ``secret_name``, read without a request to Google."""
+        if self.always_read_secret_manager is True:
+            return None
+        cached: Final[object] = self.cache.get_cache(secret_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InMemoryCache.get_cache is untyped
+        return cached if isinstance(cached, str) else None
+
     def forget_cached_secret(self, secret_name: str) -> None:
         self._invalidate_secret_cache(secret_name)
 

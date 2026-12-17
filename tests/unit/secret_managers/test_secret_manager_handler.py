@@ -1,12 +1,23 @@
 import asyncio
 import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+import google.auth
 import pytest
+from google.auth.credentials import Credentials
 from pydantic import BaseModel, ConfigDict
 
+import litellm
+import litellm.proxy.proxy_server
+from litellm.secret_managers import secret_manager_handler
+from litellm.secret_managers.cyberark_secret_manager import CyberArkSecretManager
+from litellm.secret_managers.google_secret_manager import GoogleSecretManager
+from litellm.secret_managers.hashicorp_secret_manager import HashicorpSecretManager
 from litellm.secret_managers.secret_manager_handler import async_get_secret_from_manager, get_secret_from_manager
 from litellm.types.secret_managers.main import KeyManagementSystem
 
@@ -138,3 +149,81 @@ async def test_google_secret_manager_reads_can_finish_while_vault_is_busy() -> N
     finally:
         release_vault.set()
         assert await pending_vault == "vault value"
+
+
+class _UnusedCredentials(Credentials):
+    def refresh(self, request: object) -> None:
+        self.token = "unused"
+
+
+def _vault_holding(monkeypatch: pytest.MonkeyPatch, secret_name: str, value: str) -> HashicorpSecretManager:
+    monkeypatch.setenv("HCP_VAULT_TOKEN", "handler-test-token")
+    manager: Final = HashicorpSecretManager()
+    manager.cache.set_cache(manager._build_secret_target(secret_name, None)["url"], {"data": {"data": {"key": value}}})
+    return manager
+
+
+def _cyberark_holding(monkeypatch: pytest.MonkeyPatch, secret_name: str, value: str) -> CyberArkSecretManager:
+    for name, setting in {
+        "CYBERARK_API_BASE": "https://conjur.handler-test",
+        "CYBERARK_ACCOUNT": "handler-test",
+        "CYBERARK_USERNAME": "handler-test",
+        "CYBERARK_API_KEY": "handler-test",
+    }.items():
+        monkeypatch.setenv(name, setting)
+    manager: Final = CyberArkSecretManager()
+    manager.cache.set_cache(secret_name, value)
+    return manager
+
+
+def _google_holding(monkeypatch: pytest.MonkeyPatch, secret_name: str, value: str) -> GoogleSecretManager:
+    monkeypatch.setattr(google.auth, "default", lambda scopes=None: (_UnusedCredentials(), "handler-test"))
+    monkeypatch.setenv("GOOGLE_SECRET_MANAGER_PROJECT_ID", "handler-test")
+    monkeypatch.delenv("GOOGLE_SECRET_MANAGER_ALWAYS_READ_SECRET_MANAGER", raising=False)
+    manager: Final = GoogleSecretManager()
+    manager.cache.set_cache(secret_name, value)
+    return manager
+
+
+@pytest.mark.parametrize(
+    ("holding", "key_manager", "busy"),
+    [
+        (_vault_holding, KeyManagementSystem.HASHICORP_VAULT, secret_manager_handler._SYNC_SECRET_MANAGER_LOCK),
+        (_cyberark_holding, KeyManagementSystem.CYBERARK, secret_manager_handler._SYNC_SECRET_MANAGER_LOCK),
+        (
+            _google_holding,
+            KeyManagementSystem.GOOGLE_SECRET_MANAGER,
+            secret_manager_handler._GOOGLE_SECRET_MANAGER_LOCK,
+        ),
+    ],
+    ids=["vault", "cyberark", "google"],
+)
+def test_a_cached_secret_is_read_while_another_thread_waits_on_the_secret_manager(
+    holding: Callable[[pytest.MonkeyPatch, str, str], object],
+    key_manager: KeyManagementSystem,
+    busy: AbstractContextManager[bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
+    monkeypatch.setattr(litellm, "_key_management_system", None)
+    client: Final = holding(monkeypatch, "HANDLER_TEST_CACHED", "cached-value")
+    held: Final = threading.Event()
+    release: Final = threading.Event()
+
+    def wait_on_the_secret_manager() -> None:
+        with busy:
+            held.set()
+            assert release.wait(timeout=30), "The test did not release the secret manager"
+
+    readers: Final = ThreadPoolExecutor(max_workers=2)
+    waiting: Final = readers.submit(wait_on_the_secret_manager)
+    try:
+        assert held.wait(timeout=5)
+        cached: Final = readers.submit(get_secret_from_manager, client, key_manager.value, "HANDLER_TEST_CACHED")
+        value: Final = cached.result(timeout=5)
+    finally:
+        release.set()
+        readers.shutdown()
+    waiting.result()
+    assert value == "cached-value"

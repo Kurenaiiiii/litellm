@@ -430,6 +430,21 @@ class HashicorpSecretManager(BaseSecretManager):
             verbose_logger.exception("Error reading secret from Hashicorp Vault: %s", e)
             return None
 
+    def cached_secret(self, secret_name: str) -> str | None:
+        """The value this client holds in its cache for ``secret_name``, read without a request to Vault. ``None`` for a
+        name ``sync_read_secret`` refuses, so that read reports it."""
+        try:
+            target: Final = self._build_secret_target(secret_name, None)
+        except ValueError:
+            return None
+        cached_body: Final[object] = self.cache.get_cache(target["url"])  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InMemoryCache.get_cache is untyped
+        if not isinstance(cached_body, Mapping):
+            return None
+        return self._get_secret_value_from_json_response(
+            cached_body,  # pyright: ignore[reportUnknownArgumentType]  # a cached Vault response body
+            target["data_key"],
+        )
+
     def forget_cached_secret(self, secret_name: str) -> None:
         self._cache_guard.forget(self.cache, self._build_secret_target(secret_name, None)["url"])
 

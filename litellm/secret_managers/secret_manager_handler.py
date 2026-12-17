@@ -9,7 +9,8 @@ import base64
 import os
 import threading
 import weakref
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from typing import Final, Protocol
 
 import litellm
@@ -108,6 +109,25 @@ def _is_base64(s: str) -> bool:
         return False
 
 
+class _CachedSecretReader(Protocol):
+    def cached_secret(self, secret_name: str) -> str | None: ...
+
+
+def _read_unless_cached(
+    client: object,
+    client_type: type[_CachedSecretReader],
+    secret_name: str,
+    lock: AbstractContextManager[bool],
+    read: Callable[[], str | None],
+) -> str | None:
+    """The value the client holds in its cache for ``secret_name``, read without ``lock``, else ``read`` under ``lock``."""
+    cached: Final = client.cached_secret(secret_name) if isinstance(client, client_type) else None
+    if cached is not None:
+        return cached
+    with lock:
+        return read()
+
+
 def get_secret_from_manager(
     client: object,
     key_manager: str,
@@ -199,8 +219,15 @@ def get_secret_from_manager(
             google_secret_manager_client: Final = require_attributes(
                 client, _GoogleSecretManagerClient, "get_secret_from_google_secret_manager"
             )
-            with _GOOGLE_SECRET_MANAGER_LOCK:
-                secret = google_secret_manager_client.get_secret_from_google_secret_manager(secret_name)
+            from litellm.secret_managers.google_secret_manager import GoogleSecretManager
+
+            secret = _read_unless_cached(
+                client,
+                GoogleSecretManager,
+                secret_name,
+                _GOOGLE_SECRET_MANAGER_LOCK,
+                lambda: google_secret_manager_client.get_secret_from_google_secret_manager(secret_name),
+            )
             print_verbose(f"secret from google secret manager: [set={secret is not None}]")
             if secret is None:
                 raise ValueError(f"No secret found in Google Secret Manager for {secret_name}")
@@ -211,8 +238,15 @@ def get_secret_from_manager(
     elif manager_type == KeyManagementSystem.HASHICORP_VAULT.value:
         try:
             hashicorp_client: Final = require_attributes(client, _SyncSecretReader, "sync_read_secret")
-            with _SYNC_SECRET_MANAGER_LOCK:
-                secret = hashicorp_client.sync_read_secret(secret_name=secret_name)
+            from litellm.secret_managers.hashicorp_secret_manager import HashicorpSecretManager
+
+            secret = _read_unless_cached(
+                client,
+                HashicorpSecretManager,
+                secret_name,
+                _SYNC_SECRET_MANAGER_LOCK,
+                lambda: hashicorp_client.sync_read_secret(secret_name=secret_name),
+            )
             if secret is None:
                 raise ValueError(f"No secret found in Hashicorp Secret Manager for {secret_name}")
         except Exception as e:
@@ -222,8 +256,15 @@ def get_secret_from_manager(
     elif manager_type == KeyManagementSystem.CYBERARK.value:
         try:
             cyberark_client: Final = require_attributes(client, _SyncSecretReader, "sync_read_secret")
-            with _SYNC_SECRET_MANAGER_LOCK:
-                secret = cyberark_client.sync_read_secret(secret_name=secret_name)
+            from litellm.secret_managers.cyberark_secret_manager import CyberArkSecretManager
+
+            secret = _read_unless_cached(
+                client,
+                CyberArkSecretManager,
+                secret_name,
+                _SYNC_SECRET_MANAGER_LOCK,
+                lambda: cyberark_client.sync_read_secret(secret_name=secret_name),
+            )
             if secret is None:
                 raise ValueError(f"No secret found in CyberArk Secret Manager for {secret_name}")
         except Exception as e:

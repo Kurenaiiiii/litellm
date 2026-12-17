@@ -231,6 +231,11 @@ class CyberArkSecretManager(BaseSecretManager):
             verbose_logger.exception("Error reading secret from CyberArk Conjur: %s", e)
             return None
 
+    def cached_secret(self, secret_name: str) -> str | None:
+        """The value this client holds in its cache for ``secret_name``, read without a request to Conjur."""
+        cached: Final[object] = self.cache.get_cache(secret_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InMemoryCache.get_cache is untyped
+        return cached if isinstance(cached, str) else None
+
     def forget_cached_secret(self, secret_name: str) -> None:
         self._cache_guard.forget(self.cache, secret_name)
 
