@@ -303,6 +303,28 @@ def test_every_reference_arrives_from_a_secret_manager_that_answers_one_read_at_
     assert served.credential_values == {key: f"secret of {reference}" for key, reference in written.items()}
 
 
+def test_a_load_stops_waiting_for_a_slow_secret_manager_at_the_load_deadline(monkeypatch: pytest.MonkeyPatch):
+    one_at_a_time: Final = threading.Lock()
+
+    def read(reference: str) -> str:
+        with one_at_a_time:
+            threading.Event().wait(0.3)
+        return f"secret of {reference}"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 1.0)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_LOAD_SECONDS", 0.5)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    written: Final = {
+        f"key_{i}": f"os.environ/HYDRATION_TEST_PAST_LOAD_{i}" for i in range(CREDENTIAL_REFERENCE_READERS)
+    }
+
+    (served,) = resolved_credentials((_bedrock_credential(**written),))
+
+    assert set(served.credential_values.values()) & set(written.values())
+
+
 def test_references_are_read_side_by_side(monkeypatch: pytest.MonkeyPatch):
     both_in_flight: Final = threading.Barrier(2)
 

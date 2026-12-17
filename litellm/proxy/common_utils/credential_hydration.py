@@ -7,6 +7,7 @@ in-memory list has not yet picked up a credential another pod just wrote or upda
 
 import asyncio
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from itertools import chain
@@ -15,7 +16,11 @@ from typing import Final, TypeAlias, cast  # noqa: TID251  # narrows untyped cre
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import CREDENTIAL_REFERENCE_READ_SECONDS, CREDENTIAL_REFERENCE_READERS
+from litellm.constants import (
+    CREDENTIAL_REFERENCE_LOAD_SECONDS,
+    CREDENTIAL_REFERENCE_READ_SECONDS,
+    CREDENTIAL_REFERENCE_READERS,
+)
 from litellm.litellm_core_utils.clientside_credential_handler import clientside_credential_keys
 from litellm.models.credentials import ResolvedCredentialItem
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
@@ -154,10 +159,11 @@ def _read_references(credential_names: Mapping[str, str], unserved: frozenset[st
 
 
 def _wait_while_reads_finish(reads: frozenset[Future[_Secret]]) -> None:
-    """Returns once every read is done, or once none has finished for the deadline."""
+    """Returns once every read is done, once none has finished for the read deadline, or at the load deadline."""
+    load_deadline: Final = time.monotonic() + CREDENTIAL_REFERENCE_LOAD_SECONDS
     pending: frozenset[Future[_Secret]] = reads
-    while pending:
-        if not wait(pending, timeout=CREDENTIAL_REFERENCE_READ_SECONDS, return_when=FIRST_COMPLETED).done:
+    while pending and (left := load_deadline - time.monotonic()) > 0:
+        if not wait(pending, timeout=min(CREDENTIAL_REFERENCE_READ_SECONDS, left), return_when=FIRST_COMPLETED).done:
             return
         pending = frozenset(read for read in pending if not read.done())
 
