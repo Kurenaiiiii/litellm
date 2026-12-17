@@ -14,7 +14,9 @@ from litellm.proxy.common_utils.credential_hydration import (
     named_credential_wif_fields,
     resolved_credentials,
 )
+from litellm.constants import CREDENTIAL_REFERENCE_READERS
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.types.secret_managers.main import KeyManagementSettings
 from litellm.types.utils import CredentialItem
 
 
@@ -160,6 +162,11 @@ def test_a_failed_read_keeps_the_last_secret_of_the_same_reference_only(
     assert pointed_elsewhere.credential_values == {"aws_access_key_id": "os.environ/SECOND"}
 
 
+def _secret_manager_holding(monkeypatch: pytest.MonkeyPatch, hosted_keys: list[str] | None = None) -> None:
+    monkeypatch.setattr(litellm, "secret_manager_client", MagicMock())
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(hosted_keys=hosted_keys))
+
+
 def _until(condition: Callable[[], bool]) -> bool:
     return any(condition() or threading.Event().wait(0.01) for _ in range(1000))
 
@@ -177,6 +184,7 @@ def test_a_read_that_hangs_holds_up_one_load_and_is_not_started_again(monkeypatc
     monkeypatch.setattr(credential_hydration, "get_secret", read)
     monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 0.2)
     monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
     hung: Final = _bedrock_credential(aws_access_key_id="os.environ/HUNG", aws_region_name="os.environ/QUICK")
     quick: Final = "secret of os.environ/QUICK"
 
@@ -188,6 +196,7 @@ def test_a_read_that_hangs_holds_up_one_load_and_is_not_started_again(monkeypatc
         with ThreadPoolExecutor(max_workers=1) as caller:
             (second,) = caller.submit(resolved_credentials, (hung,)).result(timeout=10)
         assert second.credential_values == first.credential_values
+        reads_while_hung: Final = started.count("os.environ/HUNG")
     finally:
         answer.set()
 
@@ -197,7 +206,57 @@ def test_a_read_that_hangs_holds_up_one_load_and_is_not_started_again(monkeypatc
             == {"aws_access_key_id": "secret of os.environ/HUNG", "aws_region_name": quick}
         )
     )
-    assert started.count("os.environ/HUNG") == 1
+    assert reads_while_hung == 1
+
+
+def test_a_reference_that_has_a_secret_keeps_it_without_waiting_until_a_newer_read_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    answer: Final = threading.Event()
+    current: Final = {"secret": "AKIA-first"}  # mutable-ok: the secret the manager holds, rotated by the test
+
+    def read(reference: str) -> str:
+        if current["secret"] == "AKIA-rotated":
+            answer.wait(timeout=60)
+        return current["secret"]
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    stored: Final = _bedrock_credential(aws_access_key_id="os.environ/HYDRATION_TEST_ROTATING")
+    monkeypatch.setattr(litellm, "credential_list", list(resolved_credentials((stored,))))
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 60)
+    current["secret"] = "AKIA-rotated"
+
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        try:
+            (while_reading,) = caller.submit(resolved_credentials, (stored,)).result(timeout=10)
+        finally:
+            answer.set()
+
+    assert while_reading.credential_values == {"aws_access_key_id": "AKIA-first"}
+    assert _until(lambda: resolved_credentials((stored,))[0].credential_values == {"aws_access_key_id": "AKIA-rotated"})
+
+
+def test_a_reference_that_never_gave_a_secret_is_waited_for_on_the_next_load(monkeypatch: pytest.MonkeyPatch):
+    answers: Final = iter([None, "AKIA-late"])
+
+    def read(reference: str) -> str | None:
+        answer = next(answers)
+        if answer is not None:
+            threading.Event().wait(0.3)
+        return answer
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    stored: Final = _bedrock_credential(aws_access_key_id="os.environ/HYDRATION_TEST_NEVER_READ")
+    monkeypatch.setattr(litellm, "credential_list", list(resolved_credentials((stored,))))
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 60)
+
+    (served,) = resolved_credentials((stored,))
+
+    assert served.credential_values == {"aws_access_key_id": "AKIA-late"}
 
 
 def test_references_are_read_side_by_side(monkeypatch: pytest.MonkeyPatch):
@@ -209,6 +268,7 @@ def test_references_are_read_side_by_side(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(credential_hydration, "get_secret", read)
     monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
 
     (served,) = resolved_credentials(
         (_bedrock_credential(aws_access_key_id="os.environ/ONE", aws_secret_access_key="os.environ/TWO"),)
@@ -218,3 +278,30 @@ def test_references_are_read_side_by_side(monkeypatch: pytest.MonkeyPatch):
         "aws_access_key_id": "secret of os.environ/ONE",
         "aws_secret_access_key": "secret of os.environ/TWO",
     }
+
+
+def test_a_name_the_secret_manager_is_not_asked_for_resolves_while_every_reader_is_stuck(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    answer: Final = threading.Event()
+    hosted: Final = [f"HYDRATION_TEST_HUNG_{i}" for i in range(CREDENTIAL_REFERENCE_READERS)]
+
+    def read(reference: str) -> str | None:
+        if reference.removeprefix("os.environ/") in hosted:
+            answer.wait(timeout=60)
+        return {"os.environ/HYDRATION_TEST_LOCAL": "AKIA-local"}.get(reference)
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 0.2)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch, hosted_keys=hosted)
+
+    try:
+        resolved_credentials(
+            (_bedrock_credential(**{f"key_{i}": f"os.environ/{name}" for i, name in enumerate(hosted)}),)
+        )
+        (served,) = resolved_credentials((_bedrock_credential(aws_access_key_id="os.environ/HYDRATION_TEST_LOCAL"),))
+    finally:
+        answer.set()
+
+    assert served.credential_values == {"aws_access_key_id": "AKIA-local"}
