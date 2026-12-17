@@ -259,6 +259,50 @@ def test_a_reference_that_never_gave_a_secret_is_waited_for_on_the_next_load(mon
     assert served.credential_values == {"aws_access_key_id": "AKIA-late"}
 
 
+def test_an_oidc_reference_that_hangs_holds_up_a_load_only_until_the_deadline(monkeypatch: pytest.MonkeyPatch):
+    answer: Final = threading.Event()
+
+    def read(reference: str) -> str:
+        answer.wait(timeout=60)
+        return "oidc-token"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 0.2)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    reference: Final = "os.environ/oidc/google/https://hydration-test.example"
+
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        try:
+            (served,) = caller.submit(resolved_credentials, (_bedrock_credential(api_key=reference),)).result(
+                timeout=10
+            )
+        finally:
+            answer.set()
+
+    assert served.credential_values == {"api_key": reference}
+
+
+def test_every_reference_arrives_from_a_secret_manager_that_answers_one_read_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    one_at_a_time: Final = threading.Lock()
+
+    def read(reference: str) -> str:
+        with one_at_a_time:
+            threading.Event().wait(0.2)
+        return f"secret of {reference}"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 1.0)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    written: Final = {f"key_{i}": f"os.environ/HYDRATION_TEST_IN_TURN_{i}" for i in range(CREDENTIAL_REFERENCE_READERS)}
+
+    (served,) = resolved_credentials((_bedrock_credential(**written),))
+
+    assert served.credential_values == {key: f"secret of {reference}" for key, reference in written.items()}
+
+
 def test_references_are_read_side_by_side(monkeypatch: pytest.MonkeyPatch):
     both_in_flight: Final = threading.Barrier(2)
 

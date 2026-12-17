@@ -8,7 +8,7 @@ in-memory list has not yet picked up a credential another pod just wrote or upda
 import asyncio
 import threading
 from collections.abc import Iterator, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast  # noqa: TID251  # narrows untyped credential values at the decrypt boundary
@@ -130,12 +130,18 @@ def _references_in(credential: CredentialItem) -> Mapping[str, str]:
     )
 
 
+def _read_locally(reference: str) -> bool:
+    return not reference.removeprefix("os.environ/").startswith("oidc/") and not secret_manager_would_be_consulted(
+        reference
+    )
+
+
 def _read_references(credential_names: Mapping[str, str], unserved: frozenset[str]) -> Mapping[str, _Secret]:
     from_environment: Final = MappingProxyType(
         {
             reference: _referenced_secret(name, reference)
             for reference, name in credential_names.items()
-            if not secret_manager_would_be_consulted(reference)
+            if _read_locally(reference)
         }
     )
     from_manager: Final = _read_from_manager(
@@ -147,9 +153,18 @@ def _read_references(credential_names: Mapping[str, str], unserved: frozenset[st
     return MappingProxyType({**from_environment, **from_manager})
 
 
+def _wait_while_reads_finish(reads: frozenset[Future[_Secret]]) -> None:
+    """Returns once every read is done, or once none has finished for the deadline."""
+    pending: frozenset[Future[_Secret]] = reads
+    while pending:
+        if not wait(pending, timeout=CREDENTIAL_REFERENCE_READ_SECONDS, return_when=FIRST_COMPLETED).done:
+            return
+        pending = frozenset(read for read in pending if not read.done())
+
+
 def _read_from_manager(credential_names: Mapping[str, str], unserved: frozenset[str]) -> Mapping[str, _Secret]:
-    """The secrets read since the last load, by reference, and a new read of each for the next load. A load waits, up to
-    the deadline, only for a reference that has no secret yet and no read in flight."""
+    """The secrets read since the last load, by reference, and a new read of each for the next load. A load waits only
+    for references that have no secret yet and no read in flight, while the secret manager keeps answering them."""
     with _PENDING_READS_LOCK:
         finished: Final = MappingProxyType(
             {
@@ -170,7 +185,7 @@ def _read_from_manager(credential_names: Mapping[str, str], unserved: frozenset[
         awaited: Final = MappingProxyType(
             {reference: read for reference, read in started.items() if reference in unserved - finished.keys()}
         )
-        _ = wait(awaited.values(), timeout=CREDENTIAL_REFERENCE_READ_SECONDS)
+        _wait_while_reads_finish(frozenset(awaited.values()))
         arrived: Final = MappingProxyType(
             {reference: _PENDING_READS.pop(reference).result() for reference, read in awaited.items() if read.done()}
         )

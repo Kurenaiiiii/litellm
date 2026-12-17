@@ -49,7 +49,9 @@ _REGION: Final = "CREDENTIAL_REF_AWS_REGION"
 _BEARER: Final = "CREDENTIAL_REF_PROVIDER_KEY"
 _ABSENT: Final = "CREDENTIAL_REF_ABSENT_KEY"
 _UNHOSTED: Final = "CREDENTIAL_REF_UNHOSTED_KEY"
-_HOSTED: Final = (_ACCESS_KEY, _SECRET_KEY, _REGION, _BEARER, _ABSENT)
+_SLOW_NAMES: Final = tuple(f"CREDENTIAL_REF_SLOW_{index}" for index in range(9))
+_SLOW_READ_SECONDS: Final = 0.8
+_HOSTED: Final = (_ACCESS_KEY, _SECRET_KEY, _REGION, _BEARER, _ABSENT, *_SLOW_NAMES)
 _BEDROCK_MODEL: Final = "us.anthropic.claude-sonnet-5-5"
 _AMBIENT_KEY: Final = "ambient-openai-key"
 
@@ -63,6 +65,7 @@ class _Vault:
     secrets: dict[str, str] = field(default_factory=dict)
     failing: threading.Event = field(default_factory=threading.Event)
     silent: threading.Event = field(default_factory=threading.Event)
+    slow: threading.Event = field(default_factory=threading.Event)
     answering_again: threading.Event = field(default_factory=threading.Event)
     unanswered: list[str] = field(default_factory=list)
 
@@ -78,6 +81,8 @@ class _Vault:
         if self.silent.is_set():
             self.unanswered.append(name)
             self.answering_again.wait(timeout=60)
+        if self.slow.is_set():
+            self.answering_again.wait(timeout=_SLOW_READ_SECONDS)
         if self.failing.is_set():
             self.unanswered.append(name)
             return Reply(status=503, body=b'{"errors": ["Vault is sealed"]}')
@@ -503,3 +508,18 @@ def test_a_worker_that_starts_after_the_reference_was_stored_never_waits_for_a_r
             rig.owned.kill_worker(pid)
         assert frozenset(rig.sent_credential(vault_model) for _ in range(8)) == {(200, rig.vault.secrets[_BEARER])}
         assert frozenset(rig.sent_credential(saved_model) for _ in range(8)) == {(200, rig.provider.unhosted_key)}
+
+
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 240)
+def test_a_worker_that_starts_against_a_slow_vault_serves_every_stored_reference(tmp_path: Path) -> None:
+    with _running_rig(tmp_path, reload_seconds=3600, workers=2) as rig, rig.proxy.scenario() as scenario:
+        rig.vault.secrets.update(dict.fromkeys(_SLOW_NAMES, rig.vault.secrets[_BEARER]))
+        models: Final = tuple(
+            _openai_model(rig, scenario, _credential(rig, scenario, {"api_key": _reference(name)}, "openai"))
+            for name in _SLOW_NAMES
+        )
+        with rig.vault.outage(rig.vault.slow):
+            for pid in rig.owned.worker_pids():
+                rig.owned.kill_worker(pid)
+            sent: Final = {model: rig.sent_credential(model) for model in models}
+        assert sent == dict.fromkeys(models, (200, rig.vault.secrets[_BEARER]))
