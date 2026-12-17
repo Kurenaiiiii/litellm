@@ -431,8 +431,6 @@ class HashicorpSecretManager(BaseSecretManager):
             return None
 
     def cached_secret(self, secret_name: str) -> str | None:
-        """The value this client holds in its cache for ``secret_name``, read without a request to Vault. ``None`` for a
-        name ``sync_read_secret`` refuses, so that read reports it."""
         try:
             target: Final = self._build_secret_target(secret_name, None)
         except ValueError:

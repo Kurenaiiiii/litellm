@@ -120,7 +120,6 @@ def _read_unless_cached(
     lock: AbstractContextManager[bool],
     read: Callable[[], str | None],
 ) -> str | None:
-    """The value the client holds in its cache for ``secret_name``, read without ``lock``, else ``read`` under ``lock``."""
     cached: Final = client.cached_secret(secret_name) if isinstance(client, client_type) else None
     if cached is not None:
         return cached
