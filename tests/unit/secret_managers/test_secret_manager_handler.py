@@ -233,3 +233,49 @@ def test_a_cached_secret_is_read_as_stored_while_another_thread_waits_on_the_sec
         readers.shutdown()
     waiting.result()
     assert value == stored
+
+
+@pytest.mark.parametrize(
+    ("holding", "key_manager", "read"),
+    [
+        (_vault_holding, KeyManagementSystem.HASHICORP_VAULT, "sync_read_secret"),
+        (_cyberark_holding, KeyManagementSystem.CYBERARK, "sync_read_secret"),
+        (_google_holding, KeyManagementSystem.GOOGLE_SECRET_MANAGER, "get_secret_from_google_secret_manager"),
+    ],
+    ids=["vault", "cyberark", "google"],
+)
+def test_a_background_read_that_hangs_never_holds_up_a_read_outside_it(
+    holding: Callable[[pytest.MonkeyPatch, str, str], object],
+    key_manager: KeyManagementSystem,
+    read: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
+    monkeypatch.setattr(litellm, "_key_management_system", None)
+    client: Final = holding(monkeypatch, "HANDLER_TEST_CACHED", "cached-value")
+    hung: Final = threading.Event()
+    release: Final = threading.Event()
+
+    def answer(secret_name: str, **_: object) -> str:
+        if secret_name == "HANDLER_TEST_HUNG":
+            hung.set()
+            assert release.wait(timeout=30), "The test did not release the hung read"
+        return f"{secret_name}-value"
+
+    monkeypatch.setattr(client, read, answer)
+
+    def read_in_background() -> str | None:
+        with secret_manager_handler.reading_in_background():
+            return get_secret_from_manager(client, key_manager.value, "HANDLER_TEST_HUNG")
+
+    readers: Final = ThreadPoolExecutor(max_workers=2)
+    background: Final = readers.submit(read_in_background)
+    try:
+        assert hung.wait(timeout=5)
+        outside: Final = readers.submit(get_secret_from_manager, client, key_manager.value, "HANDLER_TEST_UNCACHED")
+        value: Final = outside.result(timeout=5)
+    finally:
+        release.set()
+        readers.shutdown()
+    assert (background.result(), value) == ("HANDLER_TEST_HUNG-value", "HANDLER_TEST_UNCACHED-value")

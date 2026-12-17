@@ -27,6 +27,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helpe
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.secret_managers.main import get_secret, secret_manager_would_be_consulted
+from litellm.secret_managers.secret_manager_handler import reading_in_background
 from litellm.types.router import (
     GenericLiteLLMParams,
     holds_secret_pointer,
@@ -111,7 +112,8 @@ def environment_reference(key: str, value: object) -> str | None:
 
 def _referenced_secret(credential_name: str, reference: str) -> _Secret:
     try:
-        secret: Final = get_secret(reference)
+        with reading_in_background():
+            secret: Final = get_secret(reference)
     except Exception as e:  # noqa: BLE001  # one unreadable reference must not stop the other credentials loading
         verbose_proxy_logger.warning(
             "Credential '%s': reading %s failed with %s", credential_name, reference, type(e).__name__
@@ -183,7 +185,7 @@ def _read_from_manager(
     credential_names: Mapping[str, str], new: frozenset[str], in_use: frozenset[str]
 ) -> Mapping[str, _Secret]:
     """The secrets read since the last load, by reference, and a new read of each for the next load. A load waits, while
-    the secret manager keeps answering, only for references a credential did not hold before and that no read since
+    its own reads keep finishing, only for references a credential did not hold before and that no read since
     the last load gave a secret. A finished read of a reference no loaded credential uses is dropped, so it cannot hand
     out an old secret later."""
     with _PENDING_READS_LOCK:

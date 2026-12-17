@@ -9,8 +9,9 @@ import base64
 import os
 import threading
 import weakref
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Generator, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from typing import Final, Protocol
 
 import litellm
@@ -20,6 +21,9 @@ from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagem
 
 _SYNC_SECRET_MANAGER_LOCK: Final = threading.RLock()
 _GOOGLE_SECRET_MANAGER_LOCK: Final = threading.RLock()
+_BACKGROUND_SYNC_SECRET_MANAGER_LOCK: Final = threading.RLock()
+_BACKGROUND_GOOGLE_SECRET_MANAGER_LOCK: Final = threading.RLock()
+_READING_IN_BACKGROUND: Final[ContextVar[bool]] = ContextVar("secret_manager_reading_in_background", default=False)
 _LOOP_SYNC_LOCKS: Final[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = (
     weakref.WeakKeyDictionary()
 )
@@ -113,17 +117,29 @@ class _CachedSecretReader(Protocol):
     def cached_secret(self, secret_name: str) -> str | None: ...
 
 
+@contextmanager
+def reading_in_background() -> Generator[None]:
+    """Vault, CyberArk and Google Secret Manager reads made inside this block queue on their own locks, apart from the
+    reads made outside it."""
+    token: Final = _READING_IN_BACKGROUND.set(True)
+    try:
+        yield
+    finally:
+        _READING_IN_BACKGROUND.reset(token)
+
+
 def _read_unless_cached(
     client: object,
     client_type: type[_CachedSecretReader],
     secret_name: str,
-    lock: AbstractContextManager[bool],
+    locks: tuple[AbstractContextManager[bool], AbstractContextManager[bool]],
     read: Callable[[], str | None],
 ) -> str | None:
     cached: Final = client.cached_secret(secret_name) if isinstance(client, client_type) else None
     if cached is not None:
         return cached
-    with lock:
+    foreground, background = locks
+    with background if _READING_IN_BACKGROUND.get() else foreground:
         return read()
 
 
@@ -224,7 +240,7 @@ def get_secret_from_manager(
                 client,
                 GoogleSecretManager,
                 secret_name,
-                _GOOGLE_SECRET_MANAGER_LOCK,
+                (_GOOGLE_SECRET_MANAGER_LOCK, _BACKGROUND_GOOGLE_SECRET_MANAGER_LOCK),
                 lambda: google_secret_manager_client.get_secret_from_google_secret_manager(secret_name),
             )
             print_verbose(f"secret from google secret manager: [set={secret is not None}]")
@@ -243,7 +259,7 @@ def get_secret_from_manager(
                 client,
                 HashicorpSecretManager,
                 secret_name,
-                _SYNC_SECRET_MANAGER_LOCK,
+                (_SYNC_SECRET_MANAGER_LOCK, _BACKGROUND_SYNC_SECRET_MANAGER_LOCK),
                 lambda: hashicorp_client.sync_read_secret(secret_name=secret_name),
             )
             if secret is None:
@@ -261,7 +277,7 @@ def get_secret_from_manager(
                 client,
                 CyberArkSecretManager,
                 secret_name,
-                _SYNC_SECRET_MANAGER_LOCK,
+                (_SYNC_SECRET_MANAGER_LOCK, _BACKGROUND_SYNC_SECRET_MANAGER_LOCK),
                 lambda: cyberark_client.sync_read_secret(secret_name=secret_name),
             )
             if secret is None:
