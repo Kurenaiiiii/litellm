@@ -4876,9 +4876,14 @@ async def test_ProxyConfig_get_credentials_loads_the_others_when_one_reference_i
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+    from litellm.proxy.common_utils import credential_hydration
 
+    def unreadable_secret(name: str) -> str:
+        raise ValueError(f"{name} is unreadable")
+
+    monkeypatch.setattr(credential_hydration, "get_secret", unreadable_secret)
     pc = ProxyConfig()
-    unreadable = "os.environ/oidc/no-such-provider/audience"
+    unreadable = "os.environ/PROXY_CONFIG_TEST_UNREADABLE"
     fake_prisma = MagicMock()
     fake_prisma.db.litellm_credentialstable.find_many = AsyncMock(
         return_value=[

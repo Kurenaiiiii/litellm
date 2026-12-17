@@ -122,12 +122,20 @@ def test_a_secret_pointer_field_is_left_for_the_identity_source_to_read(monkeypa
 
 @pytest.mark.parametrize(
     "reference",
-    ["os.environ/HYDRATION_TEST_UNSET", "os.environ/HYDRATION_TEST_EMPTY", "os.environ/oidc/no-such-provider/audience"],
+    ["os.environ/HYDRATION_TEST_UNSET", "os.environ/HYDRATION_TEST_EMPTY", "os.environ/HYDRATION_TEST_UNREADABLE"],
     ids=["unset", "empty", "unreadable"],
 )
 def test_a_reference_without_a_value_stays_as_written_beside_the_ones_that_resolve(
     reference: str, monkeypatch: pytest.MonkeyPatch
 ):
+    read_secret: Final = credential_hydration.get_secret
+
+    def read(name: str) -> object:
+        if name == "os.environ/HYDRATION_TEST_UNREADABLE":
+            raise ValueError("unreadable")
+        return read_secret(name)
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
     monkeypatch.delenv("HYDRATION_TEST_UNSET", raising=False)
     monkeypatch.setenv("HYDRATION_TEST_EMPTY", "")
     monkeypatch.setenv("HYDRATION_TEST_ACCESS_KEY", "AKIA-from-env")
@@ -259,27 +267,20 @@ def test_a_reference_that_never_gave_a_secret_is_waited_for_on_the_next_load(mon
     assert served.credential_values == {"aws_access_key_id": "AKIA-late"}
 
 
-def test_an_oidc_reference_that_hangs_holds_up_a_load_only_until_the_deadline(monkeypatch: pytest.MonkeyPatch):
-    answer: Final = threading.Event()
-
-    def read(reference: str) -> str:
-        answer.wait(timeout=60)
-        return "oidc-token"
-
-    monkeypatch.setattr(credential_hydration, "get_secret", read)
-    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 0.2)
+@pytest.mark.parametrize(
+    "reference",
+    ["os.environ/oidc/env/HYDRATION_TEST_OIDC_TOKEN", "os.environ/oidc/google/https://hydration-test.example"],
+    ids=["env", "google"],
+)
+def test_an_oidc_reference_is_left_as_written_and_never_read(reference: str, monkeypatch: pytest.MonkeyPatch):
+    reads: Final[list[str]] = []  # mutable-ok: the references the test's secret reader was asked for
+    monkeypatch.setenv("HYDRATION_TEST_OIDC_TOKEN", "oidc-token")
+    monkeypatch.setattr(credential_hydration, "get_secret", lambda name: reads.append(name) or "oidc-token")
     monkeypatch.setattr(litellm, "credential_list", [])
-    reference: Final = "os.environ/oidc/google/https://hydration-test.example"
 
-    with ThreadPoolExecutor(max_workers=1) as caller:
-        try:
-            (served,) = caller.submit(resolved_credentials, (_bedrock_credential(api_key=reference),)).result(
-                timeout=10
-            )
-        finally:
-            answer.set()
+    (served,) = resolved_credentials((_bedrock_credential(api_key=reference),))
 
-    assert served.credential_values == {"api_key": reference}
+    assert (served.credential_values, reads) == ({"api_key": reference}, [])
 
 
 def test_every_reference_arrives_from_a_secret_manager_that_answers_one_read_at_a_time(

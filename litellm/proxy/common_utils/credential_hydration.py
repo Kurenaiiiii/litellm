@@ -33,7 +33,12 @@ from litellm.types.router import (
     server_owned_wif_fields_present,
     server_owned_wif_fields_written,
 )
-from litellm.types.utils import CredentialItem, LlmProviders, server_owned_wif_litellm_params
+from litellm.types.utils import (
+    OIDC_SECRET_REFERENCE_PREFIX,
+    CredentialItem,
+    LlmProviders,
+    server_owned_wif_litellm_params,
+)
 
 _LITELLM_PROVIDER_IDS: Final = frozenset(provider.value for provider in LlmProviders)
 
@@ -125,19 +130,22 @@ _PENDING_READS: Final[dict[str, Future[_Secret]]] = {}  # mutable-ok: reads a la
 _PENDING_READS_LOCK: Final = threading.Lock()
 
 
+def _resolvable_reference(key: str, value: object) -> str | None:
+    """An ``os.environ/oidc/`` value is left as written: the ``oidc/`` form already resolves at call time, where the
+    rules on who may attach such a credential apply."""
+    reference: Final = environment_reference(key, value)
+    if reference is None or reference.removeprefix("os.environ/").startswith(OIDC_SECRET_REFERENCE_PREFIX):
+        return None
+    return reference
+
+
 def _references_in(credential: CredentialItem) -> Mapping[str, str]:
     return MappingProxyType(
         {
             key: reference
             for key, value in credential.credential_values.items()
-            if (reference := environment_reference(key, value)) is not None
+            if (reference := _resolvable_reference(key, value)) is not None
         }
-    )
-
-
-def _read_locally(reference: str) -> bool:
-    return not reference.removeprefix("os.environ/").startswith("oidc/") and not secret_manager_would_be_consulted(
-        reference
     )
 
 
@@ -148,7 +156,7 @@ def _read_references(
         {
             reference: _referenced_secret(name, reference)
             for reference, name in credential_names.items()
-            if _read_locally(reference)
+            if not secret_manager_would_be_consulted(reference)
         }
     )
     from_manager: Final = _read_from_manager(
@@ -254,7 +262,7 @@ def _written_references(credential: CredentialItem) -> Iterator[str]:
     return (
         reference
         for key, value in credential.written_values.items()
-        if (reference := environment_reference(key, value)) is not None
+        if (reference := _resolvable_reference(key, value)) is not None
     )
 
 
